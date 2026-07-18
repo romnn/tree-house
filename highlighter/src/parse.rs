@@ -22,6 +22,7 @@ impl Syntax {
             return Err(Error::ExceededMaximumSize);
         }
 
+        self.unresolved_injections.clear();
         let mut queue = Vec::with_capacity(32);
         let root_flags = &mut self.layer_mut(self.root).flags;
         // The root layer is always considered.
@@ -55,11 +56,15 @@ impl Syntax {
                 // always parse if this layer has never been parsed before
                 layer_data.parse(&mut parser, source, timeout, loader)?;
             }
+            if source.len_bytes() == 0 {
+                continue;
+            }
             self.run_injection_query(layer, edits, source, loader, |layer| queue.push(layer));
             self.run_local_query(layer, source, loader);
         }
 
-        if self.layer(self.root).parse_tree.is_none() {
+        let root_layer = self.layer(self.root);
+        if root_layer.parse_tree.is_none() && !root_layer.ranges.is_empty() {
             return Err(Error::NoRootConfig);
         }
 
@@ -79,6 +84,10 @@ impl LayerData {
         &mut self,
         parser: &mut Parser,
         source: RopeSlice,
+        #[cfg_attr(
+            target_arch = "wasm32",
+            expect(unused_variables, reason = "Wasm parsing has no per-parse timeout")
+        )]
         timeout: Duration,
         loader: &impl LanguageLoader,
     ) -> Result<(), Error> {
@@ -115,9 +124,12 @@ impl LayerData {
                 && tree_range.end >= included_ranges_range.end
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
         let tree = parser
             .parse_with_timeout(source, tree, timeout)
             .ok_or(Error::Timeout)?;
+        #[cfg(target_arch = "wasm32")]
+        let tree = parser.parse(source, tree).ok_or(Error::Timeout)?;
         self.parse_tree = Some(tree);
         Ok(())
     }

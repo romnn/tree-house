@@ -1,4 +1,5 @@
 use core::slice;
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem;
@@ -11,11 +12,13 @@ use crate::{Input, IntoInput, Node, Tree};
 
 enum QueryCursorData {}
 
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static CURSOR_CACHE: UnsafeCell<Vec<InactiveQueryCursor>> = UnsafeCell::new(Vec::with_capacity(8));
 }
 
 /// SAFETY: must not call itself recursively
+#[cfg(not(target_arch = "wasm32"))]
 unsafe fn with_cache<T>(f: impl FnOnce(&mut Vec<InactiveQueryCursor>) -> T) -> T {
     CURSOR_CACHE.with(|cache| f(&mut *cache.get()))
 }
@@ -123,7 +126,14 @@ impl<'tree, I: Input> QueryCursor<'_, 'tree, I> {
 
 impl<I: Input> Drop for QueryCursor<'_, '_, I> {
     fn drop(&mut self) {
-        unsafe { with_cache(|cache| cache.push(InactiveQueryCursor { ptr: self.ptr })) }
+        #[cfg(not(target_arch = "wasm32"))]
+        unsafe {
+            with_cache(|cache| cache.push(InactiveQueryCursor { ptr: self.ptr }));
+        }
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ts_query_cursor_delete(self.ptr.as_ptr());
+        }
     }
 }
 
@@ -135,12 +145,17 @@ pub struct InactiveQueryCursor {
 impl InactiveQueryCursor {
     #[must_use]
     pub fn new(range: Range<u32>, limit: u32) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let mut this = unsafe {
             with_cache(|cache| {
                 cache.pop().unwrap_or_else(|| InactiveQueryCursor {
                     ptr: NonNull::new_unchecked(ts_query_cursor_new()),
                 })
             })
+        };
+        #[cfg(target_arch = "wasm32")]
+        let mut this = InactiveQueryCursor {
+            ptr: unsafe { NonNull::new_unchecked(ts_query_cursor_new()) },
         };
         this.set_byte_range(range);
         this.set_match_limit(limit);
@@ -343,7 +358,11 @@ extern "C" {
     fn ts_query_cursor_set_match_limit(self_: *mut QueryCursorData, limit: u32);
     /// Set the range of bytes or (row, column) positions in which the query
     /// will be executed.
-    fn ts_query_cursor_set_byte_range(self_: *mut QueryCursorData, start_byte: u32, end_byte: u32);
+    fn ts_query_cursor_set_byte_range(
+        self_: *mut QueryCursorData,
+        start_byte: u32,
+        end_byte: u32,
+    ) -> bool;
 
 }
 

@@ -35,7 +35,7 @@ skidder = { path = "../skidder" }
 version = "0.3"
 package = "tree-house-bindings"
 path = "../bindings"
-features = ["ropey"]
+features = ["ropey", "tree-sitter-language"]
 
 [dependencies.once_cell]
 version = "1.19"
