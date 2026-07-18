@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::iter::{self, from_fn, Peekable};
 use std::mem::take;
 use std::sync::Arc;
@@ -52,16 +54,113 @@ pub enum InjectionLanguageMarker<'a> {
     Shebang(RopeSlice<'a>),
 }
 
+/// An owned language marker for an injection that the language loader did not resolve.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OwnedInjectionLanguageMarker {
+    /// The injection query specifies the language name directly.
+    Name(Box<str>),
+    /// The parsed document contains a language name or alias.
+    Match(Box<str>),
+    /// The parsed document contains a filename used to select a language.
+    Filename(Box<str>),
+    /// The parsed document contains a shebang interpreter used to select a language.
+    Shebang(Box<str>),
+}
+
+impl InjectionLanguageMarker<'_> {
+    fn into_owned(self) -> OwnedInjectionLanguageMarker {
+        match self {
+            Self::Name(name) => OwnedInjectionLanguageMarker::Name(name.into()),
+            Self::Match(text) => OwnedInjectionLanguageMarker::Match(owned_text(text)),
+            Self::Filename(text) => OwnedInjectionLanguageMarker::Filename(owned_text(text)),
+            Self::Shebang(text) => OwnedInjectionLanguageMarker::Shebang(owned_text(text)),
+        }
+    }
+}
+
+fn owned_text(text: RopeSlice<'_>) -> Box<str> {
+    let text: Cow<'_, str> = text.into();
+    text.into_owned().into_boxed_str()
+}
+
+/// An unresolved injection layer over absolute host-document byte ranges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedInjection {
+    /// The marker that the language loader did not resolve.
+    pub marker: OwnedInjectionLanguageMarker,
+    /// Sorted, non-overlapping content ranges in host-document coordinates.
+    pub ranges: Vec<std::ops::Range<u32>>,
+    /// Whether all ranges are parsed as one uninterrupted child document.
+    pub combined: bool,
+}
+
+/// The unresolved matches of one layer that share a target.
+///
+/// Each range keeps the extent of its match, so a narrowed re-query replaces only the ranges of
+/// the matches it re-runs, like it does for [`Injection`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingUnresolvedInjection {
+    marker: OwnedInjectionLanguageMarker,
+    /// The pattern of an `injection.combined` group, which collects every match of the pattern
+    /// and marker in the layer.
+    combined: Option<Pattern>,
+    ranges: Vec<PendingUnresolvedRange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingUnresolvedRange {
+    range: Range,
+    marker_end_byte: u32,
+    /// See [`Injection::pattern_range`].
+    pattern_range: Range,
+}
+
 #[derive(Clone, Debug)]
 pub struct InjectionQueryMatch<'tree> {
     include_children: IncludedChildren,
-    language: Language,
-    scope: Option<InjectionScope>,
+    target: InjectionTarget,
+    group: Option<MatchGroup>,
     node: Node<'tree>,
     last_match: bool,
     pattern: Pattern,
     /// The range of the node the match is rooted at, see [`Injection::pattern_range`].
     extent: Range,
+}
+
+impl InjectionQueryMatch<'_> {
+    fn language(&self) -> Option<Language> {
+        match self.target {
+            InjectionTarget::Resolved(language) => Some(language),
+            InjectionTarget::Unresolved { .. } => None,
+        }
+    }
+
+    /// The layer identity of a resolved match.
+    fn scope(&self) -> Option<InjectionScope> {
+        let language = self.language()?;
+        self.group.map(|group| match group {
+            MatchGroup::Match { id } => InjectionScope::Match { id },
+            MatchGroup::Pattern { pattern } => InjectionScope::Pattern { pattern, language },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum InjectionTarget {
+    Resolved(Language),
+    Unresolved {
+        marker: OwnedInjectionLanguageMarker,
+        marker_end_byte: u32,
+    },
+}
+
+/// The matches whose content nodes form one injection, independent of the target language.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum MatchGroup {
+    /// Per-run match id for a multi-content node match
+    Match { id: u32 },
+    /// Pattern for `injection.combined`
+    Pattern { pattern: Pattern },
 }
 
 /// The layer identity shared by the entries of one injection.
@@ -194,6 +293,17 @@ impl InjectionsQuery {
         })
     }
 
+    /// Returns fixed language names from successfully parsed injection properties.
+    pub fn static_injection_languages(&self) -> Vec<String> {
+        self.injection_properties
+            .values()
+            .filter_map(|properties| properties.language.as_deref())
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub(crate) fn configure(&self, f: &mut impl FnMut(&str) -> Option<Highlight>) {
         let local_definition_captures = self
             .local_query
@@ -223,13 +333,19 @@ impl InjectionsQuery {
             let capture = Some(matched_node.capture);
             if capture == self.injection_language_capture {
                 let range = matched_node.node.byte_range();
-                marker = Some(InjectionLanguageMarker::Match(
-                    source.byte_slice(range.start as usize..range.end as usize),
+                marker = Some((
+                    InjectionLanguageMarker::Match(
+                        source.byte_slice(range.start as usize..range.end as usize),
+                    ),
+                    range.end,
                 ));
             } else if capture == self.injection_filename_capture {
                 let range = matched_node.node.byte_range();
-                marker = Some(InjectionLanguageMarker::Filename(
-                    source.byte_slice(range.start as usize..range.end as usize),
+                marker = Some((
+                    InjectionLanguageMarker::Filename(
+                        source.byte_slice(range.start as usize..range.end as usize),
+                    ),
+                    range.end,
                 ));
             } else if capture == self.injection_shebang_capture {
                 let range = matched_node.node.byte_range();
@@ -245,9 +361,13 @@ impl InjectionsQuery {
 
                 marker = SHEBANG_REGEX
                     .captures_iter(regex_cursor::Input::new(lines))
-                    .map(|cap| {
-                        let cap = lines.byte_slice(cap.get_group(1).unwrap().range());
-                        InjectionLanguageMarker::Shebang(cap)
+                    .filter_map(|captures| {
+                        let marker_range = captures.get_group(1)?.range();
+                        let marker_end_byte = u32::try_from(marker_range.end)
+                            .ok()?
+                            .checked_add(range.start)?;
+                        let marker = lines.byte_slice(marker_range);
+                        Some((InjectionLanguageMarker::Shebang(marker), marker_end_byte))
                     })
                     .next()
             } else if capture == self.injection_content_capture {
@@ -256,18 +376,22 @@ impl InjectionsQuery {
                 last_content_node = i as u32;
             }
         }
-        let marker = marker.or(properties
-            .and_then(|p| p.language.as_deref())
-            .map(InjectionLanguageMarker::Name))?;
-
-        let language = loader.language_for_marker(marker)?;
-        let scope = if properties.is_some_and(|p| p.combined) {
-            Some(InjectionScope::Pattern {
+        let (marker, marker_end_byte) = marker.or(properties
+            .and_then(|properties| properties.language.as_deref())
+            .map(|name| (InjectionLanguageMarker::Name(name), 0)))?;
+        let target = loader.language_for_marker(marker).map_or_else(
+            || InjectionTarget::Unresolved {
+                marker: marker.into_owned(),
+                marker_end_byte,
+            },
+            InjectionTarget::Resolved,
+        );
+        let group = if properties.is_some_and(|p| p.combined) {
+            Some(MatchGroup::Pattern {
                 pattern: query_match.pattern(),
-                language,
             })
         } else if content_nodes != 1 {
-            Some(InjectionScope::Match {
+            Some(MatchGroup::Match {
                 id: query_match.id(),
             })
         } else {
@@ -276,8 +400,8 @@ impl InjectionsQuery {
 
         let node = query_match.matched_node(node_idx).node.clone();
         Some(InjectionQueryMatch {
-            language,
-            scope,
+            target,
+            group,
             include_children: properties.map(|p| p.include_children).unwrap_or_default(),
             last_match: last_content_node == node_idx,
             pattern: query_match.pattern(),
@@ -378,6 +502,7 @@ impl InjectionsQuery {
     /// Runs the query over `spans`, after growing them with [`grow_spans`]. Returns the grown
     /// spans, the anchors whose old injections are kept, and the matches. `language` returns the
     /// language of an old injection's layer, or `None` for a combined layer.
+    /// `old_unresolved` holds the extents of the old unresolved matches.
     #[allow(clippy::too_many_arguments)]
     fn execute_narrowed<'a, L: LanguageLoader>(
         &'a self,
@@ -385,13 +510,17 @@ impl InjectionsQuery {
         source: RopeSlice<'a>,
         loader: &'a L,
         old: &[Injection],
+        old_unresolved: &[Range],
         language: impl Fn(Layer) -> Option<Language>,
         parent_ranges: &[tree_sitter::Range],
         mut spans: Vec<Range>,
     ) -> (Vec<Range>, Vec<Range>, Vec<InjectionQueryMatch<'a>>) {
         let mut anchors = Vec::new();
         loop {
-            let old_extents = old.iter().map(|injection| &injection.pattern_range);
+            let old_extents = old
+                .iter()
+                .map(|injection| &injection.pattern_range)
+                .chain(old_unresolved);
             grow_spans(
                 &self.injection_query,
                 &self.capture_depths,
@@ -422,16 +551,19 @@ impl InjectionsQuery {
                 .iter()
                 .fold(false, |grew, mat| grew | absorb(&mut spans, &mat.extent));
             for anchor in &anchors {
-                if !self.anchor_holds(
-                    node,
-                    source,
-                    loader,
-                    anchor,
-                    old,
-                    &language,
-                    parent_ranges,
-                    &matches,
-                ) {
+                // Unresolved matches are only kept by re-querying them.
+                if old_unresolved.contains(anchor)
+                    || !self.anchor_holds(
+                        node,
+                        source,
+                        loader,
+                        anchor,
+                        old,
+                        &language,
+                        parent_ranges,
+                        &matches,
+                    )
+                {
                     absorb(&mut spans, anchor);
                     escaped = true;
                 }
@@ -447,6 +579,7 @@ impl InjectionsQuery {
     ///
     /// Matches that share a layer (`injection.combined`, several content nodes) are never kept,
     /// so their layer is only assigned in one place.
+    /// Unresolved matches are never kept either, since they have no old injection to compare with.
     #[allow(clippy::too_many_arguments)]
     fn anchor_holds(
         &self,
@@ -473,12 +606,15 @@ impl InjectionsQuery {
                 .iter()
                 .any(|other| ranges_intersect(&other.node.byte_range(), &mat.node.byte_range()))
         };
-        if rerun.iter().any(|mat| mat.scope.is_some() || overlaps(mat)) {
+        if rerun
+            .iter()
+            .any(|mat| mat.group.is_some() || mat.language().is_none() || overlaps(mat))
+        {
             return false;
         }
         let rerun = rerun.iter().flat_map(|mat| {
             intersect_ranges(mat.include_children, mat.node.clone(), parent_ranges)
-                .map(|range| (range, Some(mat.language), mat.pattern))
+                .map(|range| (range, mat.language(), mat.pattern))
         });
         let kept = old
             .iter()
@@ -610,6 +746,48 @@ pub(crate) fn grow_spans<'a>(
 }
 
 impl Syntax {
+    /// Returns unresolved injection requests within the stable source prefix.
+    ///
+    /// Captured markers are withheld until their complete source node is stable. Content ranges
+    /// that cross `stable_end` are clipped to the stable prefix.
+    pub fn unresolved_injections(&self, stable_end: u32) -> Vec<UnresolvedInjection> {
+        let mut injections = self
+            .layers
+            .iter()
+            .flat_map(|(_, layer)| &layer.unresolved)
+            .filter_map(|injection| {
+                let mut ranges = injection
+                    .ranges
+                    .iter()
+                    .filter(|range| range.marker_end_byte <= stable_end)
+                    .filter_map(|range| {
+                        let end = range.range.end.min(stable_end);
+                        (range.range.start < end).then_some(range.range.start..end)
+                    })
+                    .collect::<Vec<_>>();
+                ranges.sort_unstable_by_key(|range| (range.start, range.end));
+                ranges.dedup();
+                (!ranges.is_empty()).then(|| UnresolvedInjection {
+                    marker: injection.marker.clone(),
+                    ranges,
+                    combined: injection.combined.is_some(),
+                })
+            })
+            .collect::<Vec<_>>();
+        injections.sort_by(|left, right| {
+            left.marker
+                .cmp(&right.marker)
+                .then_with(|| left.combined.cmp(&right.combined))
+                .then_with(|| {
+                    left.ranges
+                        .iter()
+                        .map(|range| (range.start, range.end))
+                        .cmp(right.ranges.iter().map(|range| (range.start, range.end)))
+                })
+        });
+        injections
+    }
+
     pub(crate) fn run_injection_query(
         &mut self,
         layer: Layer,
@@ -639,6 +817,12 @@ impl Syntax {
         let parent_ranges = take(&mut layer_data.ranges);
         let parse_tree = layer_data.parse_tree.take().unwrap();
         let all_old = take(&mut layer_data.injections);
+        let old_unresolved = take(&mut layer_data.unresolved);
+        let old_unresolved_extents: Vec<Range> = old_unresolved
+            .iter()
+            .flat_map(|injection| &injection.ranges)
+            .map(|range| range.pattern_range.clone())
+            .collect();
 
         // Only injections that intersect the spans are re-queried. Without spans, the whole layer is re-queried.
         let spans = spans.unwrap_or_else(|| std::iter::once(0..u32::MAX).collect());
@@ -647,6 +831,7 @@ impl Syntax {
             source,
             loader,
             &all_old,
+            &old_unresolved_extents,
             |layer| {
                 let layer = self.layer(layer);
                 layer.combined_scope.is_none().then_some(layer.language)
@@ -661,6 +846,28 @@ impl Syntax {
                 intersects_any(&spans, &injection.range)
                     && !anchors.contains(&injection.pattern_range)
             });
+        // Unresolved matches are never anchored, so all of them inside a span get replaced.
+        let mut unresolved: Vec<PendingUnresolvedInjection> = old_unresolved
+            .into_iter()
+            .filter_map(|mut injection| {
+                injection
+                    .ranges
+                    .retain(|range| !intersects_any(&spans, &range.range));
+                (!injection.ranges.is_empty()).then_some(injection)
+            })
+            .collect();
+        // New matches of a combined pattern join the group of its kept unresolved matches.
+        let mut unresolved_groups: HashMap<(MatchGroup, OwnedInjectionLanguageMarker), usize> =
+            unresolved
+                .iter()
+                .enumerate()
+                .filter_map(|(index, injection)| {
+                    let group = MatchGroup::Pattern {
+                        pattern: injection.combined?,
+                    };
+                    Some(((group, injection.marker.clone()), index))
+                })
+                .collect();
         // New matches of a combined pattern reuse the layer of its kept injections. Marking the
         // layer as reused stops other matches from taking it.
         let mut preseeded: HashMap<InjectionScope, Layer> = HashMap::new();
@@ -674,54 +881,83 @@ impl Syntax {
         let mut injections: Vec<Injection> = Vec::with_capacity(old_in_span.len());
         let mut old_injections = old_in_span.into_iter().peekable();
 
+        // The content ranges of the accepted matches, resolved or not, in document order.
+        let mut accepted_ranges: Vec<Range> = Vec::new();
         let mut combined_injections: HashMap<InjectionScope, Layer> = HashMap::with_capacity(32);
         for mat in matches {
             let matched_node_range = mat.node.byte_range();
-            let mut insert_position = injections.len();
-            // if a parent node already has an injection ignore this injection
-            // in theory the first condition would be enough to detect that
-            // however in case the parent node does not include children it
-            // is possible that one of these children is another separate
-            // injection. In these cases we cannot skip the injection
-            //
-            // also the precedence sorting (and rare intersection) means that
-            // overlapping injections may be sorted not by position but by
-            // precedence (highest precedence first). the code here ensures
-            // that injections get sorted to the correct position
-            if injections
-                .last()
-                .is_some_and(|injection| injection.range.end > matched_node_range.start)
-            {
-                insert_position = injections
-                    .partition_point(|injection| injection.range.end <= matched_node_range.start);
-                if injections[insert_position].range.start < matched_node_range.end {
+            let ranges: Vec<Range> =
+                intersect_ranges(mat.include_children, mat.node.clone(), &parent_ranges).collect();
+            if ranges.is_empty() {
+                continue;
+            }
+            let Some(insert_position) =
+                injection_insert_position(&accepted_ranges, &matched_node_range)
+            else {
+                continue;
+            };
+            insert_ranges(&mut accepted_ranges, insert_position, &ranges);
+
+            let scope = mat.scope();
+            let language = match mat.target {
+                InjectionTarget::Resolved(language) => language,
+                InjectionTarget::Unresolved {
+                    marker,
+                    marker_end_byte,
+                } => {
+                    let ranges = ranges.into_iter().map(|range| PendingUnresolvedRange {
+                        range,
+                        marker_end_byte,
+                        pattern_range: mat.extent.clone(),
+                    });
+                    let Some(group) = mat.group else {
+                        unresolved.push(PendingUnresolvedInjection {
+                            marker,
+                            combined: None,
+                            ranges: ranges.collect(),
+                        });
+                        continue;
+                    };
+                    let key = (group, marker);
+                    match unresolved_groups.get(&key) {
+                        Some(&index) => unresolved[index].ranges.extend(ranges),
+                        None => {
+                            unresolved_groups.insert(key.clone(), unresolved.len());
+                            unresolved.push(PendingUnresolvedInjection {
+                                marker: key.1,
+                                combined: match group {
+                                    MatchGroup::Pattern { pattern } => Some(pattern),
+                                    MatchGroup::Match { .. } => None,
+                                },
+                                ranges: ranges.collect(),
+                            });
+                        }
+                    }
                     continue;
                 }
-            }
+            };
 
             // Combined injection matches share one layer and may still reuse that layer's old
             // injections.
-            let combined_layer = mat.scope.and_then(|scope| {
+            let combined_layer = scope.and_then(|scope| {
                 combined_injections
                     .get(&scope)
                     .or_else(|| preseeded.get(&scope))
                     .copied()
             });
             let reused_injection = self.reuse_injection(
-                mat.language,
+                language,
                 &matched_node_range,
                 combined_layer,
                 &mut old_injections,
             );
             // Only `injection.combined` layers keep their scope after the update. A
             // multi-content-node match is always re-run whole, so its layer doesn't need one.
-            let combined_scope = mat
-                .scope
-                .filter(|scope| matches!(scope, InjectionScope::Pattern { .. }));
-            let layer = match mat.scope {
+            let combined_scope = scope.filter(|scope| matches!(scope, InjectionScope::Pattern { .. }));
+            let layer = match scope {
                 Some(scope @ InjectionScope::Match { .. }) if mat.last_match => {
                     combined_injections.remove(&scope).unwrap_or_else(|| {
-                        self.init_injection(layer, mat.language, reused_injection, combined_scope)
+                        self.init_injection(layer, language, reused_injection, combined_scope)
                     })
                 }
                 Some(scope) => match combined_injections.get(&scope) {
@@ -732,7 +968,7 @@ impl Syntax {
                             Some(existing) => existing,
                             None => self.init_injection(
                                 layer,
-                                mat.language,
+                                language,
                                 reused_injection,
                                 combined_scope,
                             ),
@@ -741,11 +977,11 @@ impl Syntax {
                         injection_layer
                     }
                 },
-                None => self.init_injection(layer, mat.language, reused_injection, combined_scope),
+                None => self.init_injection(layer, language, reused_injection, combined_scope),
             };
 
-            let old_len = injections.len();
-            for range in intersect_ranges(mat.include_children, mat.node, &parent_ranges) {
+            // The merge below sorts the injections into document order.
+            for range in ranges {
                 injections.push(Injection {
                     range,
                     layer,
@@ -753,10 +989,13 @@ impl Syntax {
                     pattern: mat.pattern,
                 });
             }
-            if old_len != insert_position {
-                let inserted = injections.len() - old_len;
-                injections[insert_position..].rotate_right(inserted);
-            }
+        }
+
+        for injection in &mut unresolved {
+            injection.ranges.sort_unstable_by_key(|range| {
+                (range.range.start, range.range.end, range.marker_end_byte)
+            });
+            injection.ranges.dedup();
         }
 
         // Merge the kept injections with the re-queried ones.
@@ -774,6 +1013,7 @@ impl Syntax {
         layer_data.ranges = parent_ranges;
         layer_data.parse_tree = Some(parse_tree);
         layer_data.injections = final_injections;
+        layer_data.unresolved = unresolved;
         self.update_children(layer, &mut parse_layer);
     }
 
@@ -814,10 +1054,18 @@ impl Syntax {
     /// Maps the layer's injections through the edits. Injections no edit touched just shift.
     /// The others are approximate until the next parse re-queries them.
     pub(crate) fn map_injections(&mut self, layer: Layer, map: &EditMap) {
-        let injections = &self.layer(layer).injections;
-        let end = injections
+        let layer_data = self.layer(layer);
+        let end = layer_data
+            .injections
             .iter()
             .map(|injection| injection.pattern_range.end)
+            .chain(
+                layer_data
+                    .unresolved
+                    .iter()
+                    .flat_map(|injection| &injection.ranges)
+                    .map(|range| range.pattern_range.end),
+            )
             .max();
         if map
             .edits
@@ -826,15 +1074,29 @@ impl Syntax {
         {
             return;
         }
-        for injection in &mut self.layer_mut(layer).injections {
+        let layer_data = self.layer_mut(layer);
+        for injection in &mut layer_data.injections {
             injection.range = map.down(injection.range.start)..map.down(injection.range.end);
             injection.pattern_range =
                 map.down(injection.pattern_range.start)..map.up(injection.pattern_range.end);
         }
         // A deletion can leave an injection empty. A fresh parse never has empty injections.
-        self.layer_mut(layer)
+        layer_data
             .injections
             .retain(|injection| !injection.range.is_empty());
+        for injection in &mut layer_data.unresolved {
+            for range in &mut injection.ranges {
+                range.range = map.down(range.range.start)..map.down(range.range.end);
+                range.pattern_range =
+                    map.down(range.pattern_range.start)..map.up(range.pattern_range.end);
+                // `down` keeps the zero of a marker named by the query.
+                range.marker_end_byte = map.down(range.marker_end_byte);
+            }
+            injection.ranges.retain(|range| !range.range.is_empty());
+        }
+        layer_data
+            .unresolved
+            .retain(|injection| !injection.ranges.is_empty());
     }
 
     fn init_injection(
@@ -863,6 +1125,7 @@ impl Syntax {
                     parent: Some(parent),
                     locals: Locals::default(),
                     combined_scope,
+                    unresolved: Vec::new(),
                 });
                 Layer(layer as u32)
             }
@@ -889,6 +1152,34 @@ impl Syntax {
                 && (!self.layer(injection.layer).flags.reused
                     || combined_layer == Some(injection.layer))
         })
+    }
+}
+
+/// Where the content ranges of a match go in the sorted `accepted_ranges`, or `None` when an
+/// accepted match already claims part of the matched node.
+fn injection_insert_position(accepted_ranges: &[Range], matched_node_range: &Range) -> Option<usize> {
+    // A parent node with an accepted injection normally suppresses nested candidates. When the
+    // parent excludes children, its accepted ranges have holes where a child remains eligible.
+    //
+    // Precedence can present overlaps before document order, so keep the accepted ranges sorted.
+    // Unresolved winners occupy the same list so a lower-precedence resolved target cannot become
+    // visible merely because this process cannot load the winning language.
+    if accepted_ranges
+        .last()
+        .is_none_or(|range| range.end <= matched_node_range.start)
+    {
+        return Some(accepted_ranges.len());
+    }
+    let position = accepted_ranges.partition_point(|range| range.end <= matched_node_range.start);
+    (accepted_ranges[position].start >= matched_node_range.end).then_some(position)
+}
+
+fn insert_ranges(accepted_ranges: &mut Vec<Range>, insert_position: usize, ranges: &[Range]) {
+    let old_length = accepted_ranges.len();
+    accepted_ranges.extend(ranges.iter().cloned());
+    if old_length != insert_position {
+        let inserted = accepted_ranges.len() - old_length;
+        accepted_ranges[insert_position..].rotate_right(inserted);
     }
 }
 

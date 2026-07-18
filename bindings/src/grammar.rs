@@ -1,7 +1,9 @@
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
+#[cfg(not(target_arch = "wasm32"))]
 use libloading::{Library, Symbol};
 #[cfg(feature = "tree-sitter-language")]
 use tree_sitter_language::LanguageFn;
@@ -38,6 +40,7 @@ impl Grammar {
     /// # Safety
     ///
     /// `library_path` must be a valid tree sitter grammar
+    #[cfg(not(target_arch = "wasm32"))]
     pub unsafe fn new(name: &str, library_path: &Path) -> Result<Grammar, Error> {
         let library = unsafe {
             Library::new(library_path).map_err(|err| Error::DlOpen {
@@ -89,12 +92,14 @@ impl TryFrom<LanguageFn> for Grammar {
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("Error opening dynamic library {path:?}: {err}")]
     DlOpen {
         #[source]
         err: libloading::Error,
         path: PathBuf,
     },
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("Failed to load symbol {symbol}: {err}")]
     DlSym {
         #[source]

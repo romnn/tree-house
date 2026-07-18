@@ -2,7 +2,9 @@ use std::path::Path;
 use std::{env, fs};
 
 fn main() {
-    if env::var_os("DISABLED_TS_BUILD").is_some() {
+    if env::var_os("DISABLED_TS_BUILD").is_some()
+        || env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32")
+    {
         return;
     }
     let mut config = cc::Build::new();

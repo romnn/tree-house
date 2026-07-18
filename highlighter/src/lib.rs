@@ -9,7 +9,10 @@ use std::time::Duration;
 use tree_sitter::{IncompatibleGrammarError, Node, Pattern, Tree};
 
 pub use crate::config::{read_query, LanguageConfig, LanguageLoader};
-pub use crate::injections_query::{InjectionLanguageMarker, InjectionsQuery};
+use crate::injections_query::PendingUnresolvedInjection;
+pub use crate::injections_query::{
+    InjectionLanguageMarker, InjectionsQuery, OwnedInjectionLanguageMarker, UnresolvedInjection,
+};
 use crate::parse::LayerUpdateFlags;
 pub use crate::query_iter::{CapturedMatch, QueryMatchIter, QueryMatchIterEvent};
 pub use crate::tree_cursor::TreeCursor;
@@ -91,26 +94,57 @@ pub struct Syntax {
 }
 
 impl Syntax {
+    /// Parses one unrestricted root document and its resolvable injection layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source or grammar cannot be parsed.
     pub fn new(
         source: RopeSlice,
         language: Language,
         timeout: Duration,
         loader: &impl LanguageLoader,
     ) -> Result<Self, Error> {
-        let root_layer = LayerData {
-            parse_tree: None,
+        Self::new_with_ranges(
+            source,
             language,
-            flags: LayerUpdateFlags::default(),
-            ranges: vec![tree_sitter::Range::new(
+            timeout,
+            loader,
+            vec![tree_sitter::Range::new(
                 tree_sitter::Point::ZERO,
                 tree_sitter::Point::MAX,
                 0,
                 u32::MAX,
             )],
+        )
+    }
+
+    /// Parses a root document over absolute host-document ranges.
+    ///
+    /// Ranges must be sorted, non-overlapping, and use half-open byte coordinates. An empty range
+    /// list creates a valid syntax value without a root tree; callers must check
+    /// [`Self::root_tree`] before using tree-dependent traversal, query, or highlighting APIs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the ranges, source, or grammar cannot be parsed.
+    pub fn new_with_ranges(
+        source: RopeSlice,
+        language: Language,
+        timeout: Duration,
+        loader: &impl LanguageLoader,
+        ranges: Vec<tree_sitter::Range>,
+    ) -> Result<Self, Error> {
+        let root_layer = LayerData {
+            parse_tree: None,
+            language,
+            flags: LayerUpdateFlags::default(),
+            ranges,
             injections: Vec::new(),
             parent: None,
             locals: Locals::default(),
             combined_scope: None,
+            unresolved: Vec::new(),
         };
         let mut layers = Slab::with_capacity(32);
         let root = layers.insert(root_layer);
@@ -135,12 +169,26 @@ impl Syntax {
         self.root
     }
 
-    pub fn tree(&self) -> &Tree {
-        self.layer(self.root)
-            .tree()
-            .expect("`Syntax::new` would err if the root layer's tree could not be parsed")
+    /// Returns the root parse tree when at least one root range is active.
+    pub fn root_tree(&self) -> Option<&Tree> {
+        self.layer(self.root).tree()
     }
 
+    /// Returns the root parse tree.
+    ///
+    /// # Panics
+    ///
+    /// Panics when [`Self::new_with_ranges`] was called with no active ranges.
+    pub fn tree(&self) -> &Tree {
+        self.root_tree()
+            .expect("a syntax value without active root ranges has no tree")
+    }
+
+    /// Returns the smallest parse tree that covers the byte range.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no root range is active.
     #[inline]
     pub fn tree_for_byte_range(&self, start: u32, end: u32) -> &Tree {
         self.layer_and_tree_for_byte_range(start, end).1
@@ -150,17 +198,21 @@ impl Syntax {
     pub(crate) fn layer_and_tree_for_byte_range(&self, start: u32, end: u32) -> (Layer, &Tree) {
         let mut layer = self.layer_for_byte_range(start, end);
         loop {
-            // NOTE: this loop is guaranteed to terminate because the root layer always has a
-            // tree.
             if let Some(tree) = self.layer(layer).tree() {
                 return (layer, tree);
             }
-            if let Some(parent) = self.layer(layer).parent {
-                layer = parent;
-            }
+            let Some(parent) = self.layer(layer).parent else {
+                return (layer, self.tree());
+            };
+            layer = parent;
         }
     }
 
+    /// Returns the smallest named node that covers the byte range.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no root range is active.
     #[inline]
     pub fn named_descendant_for_byte_range(&self, start: u32, end: u32) -> Option<Node<'_>> {
         self.tree_for_byte_range(start, end)
@@ -168,6 +220,11 @@ impl Syntax {
             .named_descendant_for_byte_range(start, end)
     }
 
+    /// Returns the smallest node that covers the byte range.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no root range is active.
     #[inline]
     pub fn descendant_for_byte_range(&self, start: u32, end: u32) -> Option<Node<'_>> {
         self.tree_for_byte_range(start, end)
@@ -203,6 +260,11 @@ impl Syntax {
         }))
     }
 
+    /// Returns a cursor positioned at the root node.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no root range is active.
     pub fn walk(&self) -> TreeCursor<'_> {
         TreeCursor::new(self)
     }
@@ -234,6 +296,8 @@ pub struct LayerData {
     /// Set for `injection.combined` layers, so a narrowed injection query can add new matches
     /// to the existing layer even when its other injections are outside the queried spans.
     combined_scope: Option<crate::injections_query::InjectionScope>,
+    /// Matches whose language the loader did not resolve, see [`Syntax::unresolved_injections`].
+    unresolved: Vec<PendingUnresolvedInjection>,
 }
 
 /// This PartialEq implementation only checks if that
@@ -368,6 +432,7 @@ mod unit_tests {
             parent: None,
             locals: Locals::default(),
             combined_scope: None,
+            unresolved: Vec::new(),
         }
     }
 

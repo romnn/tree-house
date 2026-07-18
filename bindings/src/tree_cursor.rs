@@ -1,13 +1,17 @@
 use ::std::os::raw;
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::{c_char, CStr};
+use std::fmt;
 use std::marker::PhantomData;
-use std::{fmt, mem};
+#[cfg(not(target_arch = "wasm32"))]
+use std::mem;
 
 use crate::node::NodeRaw;
 use crate::{Node, Tree};
 
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static CACHE: Cell<Option<TreeCursorGuard>> = const { Cell::new(None) };
 }
@@ -21,8 +25,10 @@ struct TreeCursorRaw {
 }
 
 #[repr(C)]
+#[cfg(not(target_arch = "wasm32"))]
 struct TreeCursorGuard(TreeCursorRaw);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for TreeCursorGuard {
     fn drop(&mut self) {
         unsafe { ts_tree_cursor_delete(&mut self.0) }
@@ -37,6 +43,7 @@ pub struct TreeCursor<'a> {
 impl<'tree> TreeCursor<'tree> {
     pub(crate) fn new(node: &Node<'tree>) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             inner: match CACHE.take() {
                 Some(guard) => unsafe {
                     let mut cursor = guard.0.clone();
@@ -46,6 +53,8 @@ impl<'tree> TreeCursor<'tree> {
                 },
                 None => unsafe { ts_tree_cursor_new(node.as_raw()) },
             },
+            #[cfg(target_arch = "wasm32")]
+            inner: unsafe { ts_tree_cursor_new(node.as_raw()) },
             tree: PhantomData,
         }
     }
@@ -101,7 +110,12 @@ impl fmt::Debug for TreeCursorRaw {
 
 impl Drop for TreeCursor<'_> {
     fn drop(&mut self) {
-        CACHE.set(Some(TreeCursorGuard(self.inner.clone())))
+        #[cfg(not(target_arch = "wasm32"))]
+        CACHE.set(Some(TreeCursorGuard(self.inner.clone())));
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ts_tree_cursor_delete(&mut self.inner);
+        }
     }
 }
 
