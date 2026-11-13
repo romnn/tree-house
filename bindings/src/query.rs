@@ -546,15 +546,15 @@ extern "C" {
     /// source code strings.
     fn ts_query_start_byte_for_pattern(query: NonNull<QueryData>, pattern_index: u32) -> u32;
 
-    /// Defined in `ext/query_ext.c`; see [`Query::pattern_capture_depths`]. Returns whether the
-    /// pattern is rooted at the parent of its top-level steps.
+    /// Provided by the romnn/tree-sitter runtime; see [`Query::pattern_capture_depths`].
+    /// Returns whether the pattern is rooted at the parent of its top-level steps.
     fn ts_query_pattern_capture_depths(
         query: NonNull<QueryData>,
         pattern_index: u32,
         depths: *mut u32,
     ) -> bool;
 
-    /// Defined in `ext/query_ext.c`; see [`Query::pattern_depth_spread`].
+    /// Provided by the romnn/tree-sitter runtime; see [`Query::pattern_depth_spread`].
     fn ts_query_pattern_depth_spread(query: NonNull<QueryData>, pattern_index: u32) -> u32;
 
     #[cfg(test)]

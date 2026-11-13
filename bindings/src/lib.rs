@@ -13,6 +13,10 @@ pub use ropey::RopeInput;
 
 use std::ops;
 
+// The `tree-sitter` crate provides the C runtime that the `extern` blocks link against, and rustc
+// only links a dependency that the crate references.
+use tree_sitter as _;
+
 pub use grammar::{Grammar, IncompatibleGrammarError};
 pub use node::Node;
 pub use parser::{ParseOptions, ParseState, Parser, ParserInputRaw};

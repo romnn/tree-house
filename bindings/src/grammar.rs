@@ -7,11 +7,10 @@ use libloading::{Library, Symbol};
 use tree_sitter_language::LanguageFn;
 
 /// Lowest supported ABI version of a grammar.
-// WARNING: update when updating vendored c sources
-// `TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION`
-pub const MIN_COMPATIBLE_ABI_VERSION: u32 = 13;
-// `TREE_SITTER_LANGUAGE_VERSION`
-pub const ABI_VERSION: u32 = 15;
+// `TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION` of the linked runtime
+pub const MIN_COMPATIBLE_ABI_VERSION: u32 = tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION as u32;
+// `TREE_SITTER_LANGUAGE_VERSION` of the linked runtime
+pub const ABI_VERSION: u32 = tree_sitter::LANGUAGE_VERSION as u32;
 
 // opaque pointer
 enum GrammarData {}

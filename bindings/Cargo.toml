@@ -10,7 +10,7 @@ edition = "2021"
 license = "MPL-2.0"
 repository = "https://github.com/helix-editor/tree-house"
 readme = "../README.md"
-rust-version = "1.76.0"
+rust-version = "1.90.0"
 
 [features]
 ropey = ["dep:ropey"]
@@ -22,6 +22,9 @@ regex-cursor = "0.1.5"
 libloading = "0.8"
 thiserror = "2.0"
 tree-sitter-language = { version = "0.1.5", optional = true }
-
-[build-dependencies]
-cc = "1.0"
+# Provides the C runtime.
+# Only romnn/tree-sitter has the query extension these bindings call, such as
+# `ts_query_pattern_capture_depths`, so a consumer selects it with `[patch.crates-io]`.
+# The FFI declarations in `src` are checked against 0.27's `api.h`, and a new minor version may
+# change that ABI.
+tree-sitter = { version = ">=0.27.2, <0.28", default-features = false }

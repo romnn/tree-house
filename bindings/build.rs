@@ -1,34 +1,24 @@
-use std::path::Path;
+use std::path::PathBuf;
 use std::{env, fs};
 
+/// A declaration that only the romnn/tree-sitter runtime's `api.h` has.
+const QUERY_EXTENSION: &str = "ts_query_pattern_capture_depths";
+
 fn main() {
-    if env::var_os("DISABLED_TS_BUILD").is_some() {
-        return;
-    }
-    let mut config = cc::Build::new();
+    println!("cargo:rerun-if-changed=build.rs");
 
-    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let include_path = manifest_path.join("vendor/include");
-    let src_path = manifest_path.join("vendor/src");
-    let ext_path = manifest_path.join("ext/query_ext.c");
-    println!("cargo:rerun-if-changed={}", ext_path.to_str().unwrap());
-    for entry in fs::read_dir(&src_path).unwrap() {
-        let entry = entry.unwrap();
-        let path = src_path.join(entry.file_name());
-        println!("cargo:rerun-if-changed={}", path.to_str().unwrap());
-    }
+    // The `tree-sitter` crate exports its include directory through its `links` metadata.
+    let include = env::var_os("DEP_TREE_SITTER_INCLUDE")
+        .map(PathBuf::from)
+        .expect("the tree-sitter crate did not export DEP_TREE_SITTER_INCLUDE");
+    let api_header = include.join("tree_sitter").join("api.h");
+    println!("cargo:rerun-if-changed={}", api_header.display());
 
-    config
-        .flag_if_supported("-std=c11")
-        .flag_if_supported("-fvisibility=hidden")
-        .flag_if_supported("-Wshadow")
-        .flag_if_supported("-Wno-unused-parameter")
-        .flag_if_supported("-Wno-incompatible-pointer-types")
-        .include(&src_path)
-        .include(&include_path)
-        .define("_POSIX_C_SOURCE", "200112L")
-        .define("_DEFAULT_SOURCE", None)
-        .warnings(false)
-        .file(ext_path)
-        .compile("tree-sitter");
+    let api = fs::read_to_string(&api_header)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", api_header.display()));
+    assert!(
+        api.contains(QUERY_EXTENSION),
+        "tree-house-bindings needs a tree-sitter runtime with the query extension \
+         (romnn/tree-sitter); add [patch.crates-io]"
+    );
 }
