@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 
 use crate::tree::Tree;
 use crate::tree_cursor::TreeCursor;
-use crate::Grammar;
+use crate::{Grammar, Point};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -149,6 +149,12 @@ impl<'tree> Node<'tree> {
     #[inline]
     pub fn byte_range(&self) -> Range<u32> {
         self.start_byte()..self.end_byte()
+    }
+
+    /// Returns the row and column where this node starts.
+    #[inline]
+    pub fn start_point(&self) -> Point {
+        unsafe { ts_node_start_point(self.as_raw()) }
     }
 
     /// Get the node's child at the given index, where zero represents the first
@@ -337,4 +343,7 @@ extern "C" {
 
     /// Get the node's end byte.
     fn ts_node_end_byte(node: NodeRaw) -> u32;
+
+    /// Get the node's start position in rows and columns.
+    fn ts_node_start_point(node: NodeRaw) -> Point;
 }

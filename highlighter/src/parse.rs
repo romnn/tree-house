@@ -36,6 +36,7 @@ impl Syntax {
             .iter()
             .map(|(idx, _)| Layer(idx as u32))
             .collect();
+        let root = self.root;
         for &layer in &layers {
             let layer_data = self.layer_mut(layer);
             if let (Some(tree), Some(first), Some(last)) = (
@@ -45,7 +46,13 @@ impl Syntax {
             ) {
                 // Edits that start after the layer's end don't affect it.
                 let reaching = edits.partition_point(|edit| edit.start_byte <= last.end_byte);
-                if reaching > 0 && edits[reaching - 1].old_end_byte < first.start_byte {
+                // A shift moves only bytes, but the root's ranges below follow the edits in rows
+                // and columns too, so the root always takes the edits themselves to keep its tree
+                // in step with them.
+                if layer != root
+                    && reaching > 0
+                    && edits[reaching - 1].old_end_byte < first.start_byte
+                {
                     // These edits all end before the layer, so they only shift its tree.
                     tree.edit(&map.shift(reaching));
                 } else {
@@ -57,6 +64,18 @@ impl Syntax {
             }
             layer_data.locals.map(&map);
             self.map_injections(layer, &map);
+        }
+        // Child layers rebuild their ranges from their parents' injections below, but nothing
+        // derives a ranged root's ranges, so its bounded ranges follow the edits like the trees
+        // above.
+        // An unrestricted root keeps covering the whole document.
+        for range in &mut self.layer_mut(self.root).ranges {
+            if range.start_byte == 0 && range.end_byte == u32::MAX {
+                continue;
+            }
+            for edit in edits.iter().rev() {
+                edit_range(range, edit);
+            }
         }
         for &layer in &layers {
             self.set_child_ranges(layer);
@@ -142,6 +161,9 @@ impl Syntax {
             } else {
                 Some(Vec::new())
             };
+            if source.len_bytes() == 0 {
+                continue;
+            }
             self.run_injection_query(
                 layer,
                 source,
@@ -160,7 +182,8 @@ impl Syntax {
             }
         }
 
-        if self.layer(self.root).parse_tree.is_none() {
+        let root_layer = self.layer(self.root);
+        if root_layer.parse_tree.is_none() && !root_layer.ranges.is_empty() {
             return Err(Error::NoRootConfig);
         }
 
@@ -238,6 +261,76 @@ impl LayerData {
 
 fn expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Moves `range` through `edit` exactly like `ts_tree_edit` moves a tree's included ranges, so
+/// a ranged root's tree still has its layer's ranges after an edit.
+fn edit_range(range: &mut tree_sitter::Range, edit: &tree_sitter::InputEdit) {
+    if range.end_byte >= edit.old_end_byte {
+        if range.end_byte != u32::MAX {
+            range.end_byte = edit
+                .new_end_byte
+                .wrapping_add(range.end_byte - edit.old_end_byte);
+            range.end_point = point_add(
+                edit.new_end_point,
+                point_sub(range.end_point, edit.old_end_point),
+            );
+            if range.end_byte < edit.new_end_byte {
+                range.end_byte = u32::MAX;
+                range.end_point = tree_sitter::Point::MAX;
+            }
+        }
+    } else if range.end_byte > edit.start_byte {
+        range.end_byte = edit.start_byte;
+        range.end_point = edit.start_point;
+    }
+
+    if range.start_byte >= edit.old_end_byte {
+        range.start_byte = edit
+            .new_end_byte
+            .wrapping_add(range.start_byte - edit.old_end_byte);
+        range.start_point = point_add(
+            edit.new_end_point,
+            point_sub(range.start_point, edit.old_end_point),
+        );
+        if range.start_byte < edit.new_end_byte {
+            range.start_byte = u32::MAX;
+            range.start_point = tree_sitter::Point::MAX;
+        }
+    } else if range.start_byte > edit.start_byte {
+        range.start_byte = edit.start_byte;
+        range.start_point = edit.start_point;
+    }
+}
+
+/// Tree-sitter's `point_add`: the point `offset` past `base`.
+fn point_add(base: tree_sitter::Point, offset: tree_sitter::Point) -> tree_sitter::Point {
+    if offset.row > 0 {
+        tree_sitter::Point {
+            row: base.row.wrapping_add(offset.row),
+            col: offset.col,
+        }
+    } else {
+        tree_sitter::Point {
+            row: base.row,
+            col: base.col.wrapping_add(offset.col),
+        }
+    }
+}
+
+/// Tree-sitter's `point_sub`: the offset from `base` to `point`, saturating at zero.
+fn point_sub(point: tree_sitter::Point, base: tree_sitter::Point) -> tree_sitter::Point {
+    if point.row > base.row {
+        tree_sitter::Point {
+            row: point.row - base.row,
+            col: point.col,
+        }
+    } else {
+        tree_sitter::Point {
+            row: 0,
+            col: point.col.saturating_sub(base.col),
+        }
+    }
 }
 
 fn tree_has_ranges(tree: &Tree, ranges: &[tree_sitter::Range]) -> bool {
