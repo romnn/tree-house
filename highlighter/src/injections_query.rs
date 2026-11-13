@@ -107,6 +107,13 @@ pub(crate) struct PendingUnresolvedInjection {
     ranges: Vec<PendingUnresolvedRange>,
 }
 
+#[cfg(all(test, feature = "fixtures"))]
+impl PendingUnresolvedInjection {
+    pub(crate) fn marker_end_bytes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ranges.iter().map(|range| range.marker_end_byte)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingUnresolvedRange {
     range: Range,

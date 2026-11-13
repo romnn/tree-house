@@ -15,7 +15,9 @@ use crate::config::{LanguageConfig, LanguageLoader};
 use crate::fixtures::{check_highlighter_fixture, check_injection_fixture};
 use crate::highlighter::{Highlight, HighlightEvent, Highlighter};
 use crate::injections_query::{EditMap, InjectionLanguageMarker};
-use crate::{Error, Language, Layer, LayerData, Syntax};
+use crate::{
+    Error, Language, Layer, LayerData, OwnedInjectionLanguageMarker, Syntax, UnresolvedInjection,
+};
 
 const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -856,14 +858,18 @@ fn assert_matches_fresh(loader: &TestLanguageLoader, lang: Language, syntax: &Sy
         incremental.2, fresh.2,
         "highlights diverged from a fresh parse of {text:?}"
     );
+    assert_eq!(
+        incremental.3, fresh.3,
+        "unresolved injections diverged from a fresh parse of {text:?}"
+    );
 }
 
-/// The layers (with their locals), injections and highlights of `syntax`.
+/// The layers (with their locals), injections, highlights and unresolved injections of `syntax`.
 fn render(
     loader: &TestLanguageLoader,
     syntax: &Syntax,
     text: &str,
-) -> (Vec<String>, String, String) {
+) -> (Vec<String>, String, String, Vec<UnresolvedInjection>) {
     use crate::fixtures::{highlighter_fixture, injections_fixture};
     let lang_name = |lang: Language| loader.languages.get_index(lang.idx()).unwrap().0.clone();
     let mut layers: Vec<String> = syntax
@@ -888,6 +894,7 @@ fn render(
         layers,
         injections_fixture("// ", loader, lang_name, syntax, text.into(), ..),
         highlighter_fixture("// ", loader, highlight_name, syntax, text.into(), ..),
+        syntax.unresolved_injections(u32::MAX),
     )
 }
 
@@ -1043,6 +1050,17 @@ fn tree_sitter_diverged(
             .map(|injection| (injection.range.clone(), language(injection.layer)))
             .collect()
     };
+    // The order of a layer's unresolved requests depends on which of them a narrowed re-query
+    // kept, so they are compared as a sorted list.
+    let unresolved = |layer: &LayerData| -> Vec<String> {
+        let mut unresolved: Vec<_> = layer
+            .unresolved
+            .iter()
+            .map(|injection| format!("{injection:?}"))
+            .collect();
+        unresolved.sort();
+        unresolved
+    };
     !diverged.is_empty()
         && syntax.layers.iter().all(|(idx, layer)| {
             in_diverged_subtree(Layer(idx as u32))
@@ -1050,6 +1068,7 @@ fn tree_sitter_diverged(
                     other.language == layer.language
                         && other.ranges == layer.ranges
                         && injected(fresh, other) == injected(syntax, layer)
+                        && unresolved(other) == unresolved(layer)
                         && other.locals.dump() == layer.locals.dump()
                 })
         })
@@ -1319,7 +1338,7 @@ fn injection_crossing_range_seams() {
     ];
     for (text, injections, highlights) in cases {
         let syntax = Syntax::new(text.into(), lang, PARSE_TIMEOUT, &loader).unwrap();
-        let (_, rendered_injections, rendered_highlights) = render(&loader, &syntax, text);
+        let (_, rendered_injections, rendered_highlights, _) = render(&loader, &syntax, text);
         assert_eq!(rendered_injections.trim_end(), injections.trim_end());
         assert_eq!(rendered_highlights.trim_end(), highlights.trim_end());
     }
@@ -1355,6 +1374,47 @@ fn narrowed_query_fence_language() {
         )
         .unwrap();
     assert_matches_fresh(&loader, lang, &syntax, t0);
+}
+
+#[test]
+fn unresolved_injection_outside_narrowed_query() {
+    let loader = TestLanguageLoader::new();
+    let lang = loader.get("markdown");
+    // The padding keeps the unresolved fence out of the span the edit re-queries, so the fence
+    // has to be kept and shifted rather than found again.
+    let pad = "filler paragraph\n\n".repeat(80);
+    let t0 = format!("first\n\n{pad}```zz\nlet x = 1;\n```\n");
+    let t1 = format!("first!\n\n{pad}```zz\nlet x = 1;\n```\n");
+    let pos = "first".len() as u32;
+    let mut syntax = Syntax::new(t0.as_str().into(), lang, PARSE_TIMEOUT, &loader).unwrap();
+    syntax
+        .update(
+            t1.as_str().into(),
+            PARSE_TIMEOUT,
+            &[edit(pos, pos, pos + 1)],
+            &loader,
+        )
+        .unwrap();
+
+    let marker = OwnedInjectionLanguageMarker::Match("zz".into());
+    let content_start = t1.find("let x").unwrap() as u32;
+    let unresolved = syntax.unresolved_injections(u32::MAX);
+    let [fence] = unresolved.as_slice() else {
+        panic!("expected only the fence to be unresolved: {unresolved:?}");
+    };
+    assert_eq!(fence.marker, marker);
+    assert!(!fence.combined);
+    assert_eq!(fence.ranges.first().unwrap().start, content_start);
+    // The marker end is shifted too, so the fence stays withheld until the marker is stable.
+    let marker_end = (t1.find("zz").unwrap() + 2) as u32;
+    let marker_ends: Vec<_> = syntax
+        .layers
+        .iter()
+        .flat_map(|(_, layer)| &layer.unresolved)
+        .flat_map(|injection| injection.marker_end_bytes())
+        .collect();
+    assert_eq!(marker_ends, [marker_end]);
+    assert_matches_fresh(&loader, lang, &syntax, &t1);
 }
 
 #[test]
@@ -1584,6 +1644,171 @@ fn rust_edit_sweep() {
         }
     }
     eprintln!("steps where tree-sitter diverged from a fresh parse: {diverged}");
+}
+
+/// Edits move the bounded ranges of a ranged root with the text around them, in bytes and
+/// points, so the next parse reads the same root text as before.
+#[test]
+fn ranged_root_follows_edits() {
+    let loader = TestLanguageLoader::new();
+    let rust = loader.get("rust");
+    let range = |start: (u32, u32, u32), end: (u32, u32, u32)| {
+        tree_sitter::Range::new(
+            Point {
+                row: start.1,
+                col: start.2,
+            },
+            Point {
+                row: end.1,
+                col: end.2,
+            },
+            start.0,
+            end.0,
+        )
+    };
+    let mut syntax = Syntax::new_with_ranges(
+        "xxfn f(){}yy".into(),
+        rust,
+        PARSE_TIMEOUT,
+        &loader,
+        vec![range((2, 0, 2), (10, 0, 10))],
+    )
+    .unwrap();
+
+    // Inserting `z` on the same line and then `a\n` above it moves the range right and down.
+    let steps = [
+        (
+            "zxxfn f(){}yy",
+            InputEdit {
+                start_byte: 0,
+                old_end_byte: 0,
+                new_end_byte: 1,
+                start_point: Point::ZERO,
+                old_end_point: Point::ZERO,
+                new_end_point: Point { row: 0, col: 1 },
+            },
+            range((3, 0, 3), (11, 0, 11)),
+        ),
+        (
+            "a\nzxxfn f(){}yy",
+            InputEdit {
+                start_byte: 0,
+                old_end_byte: 0,
+                new_end_byte: 2,
+                start_point: Point::ZERO,
+                old_end_point: Point::ZERO,
+                new_end_point: Point { row: 1, col: 0 },
+            },
+            range((5, 1, 3), (13, 1, 11)),
+        ),
+    ];
+    for (text, edit, expected) in steps {
+        syntax
+            .update(text.into(), PARSE_TIMEOUT, &[edit], &loader)
+            .unwrap();
+        assert_eq!(syntax.layer(syntax.root()).ranges, [expected]);
+
+        // The root still parses only `fn f(){}`, exactly like a fresh parse over the moved range.
+        let fresh =
+            Syntax::new_with_ranges(text.into(), rust, PARSE_TIMEOUT, &loader, vec![expected])
+                .unwrap();
+        assert_eq!(tree_sexp(syntax.tree()), tree_sexp(fresh.tree()));
+
+        // The edit moved the kept tree in points too, not only the stored ranges.
+        // Comparing trees as S-expressions or by byte ranges would miss stale rows and columns.
+        assert_eq!(*syntax.tree().included_ranges(), [expected]);
+        let fn_keyword = |tree: &tree_sitter::Tree| {
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(expected.start_byte, expected.start_byte + 2)
+                .unwrap();
+            (node.kind().to_owned(), node.start_point())
+        };
+        assert_eq!(fn_keyword(syntax.tree()), fn_keyword(fresh.tree()));
+        assert_eq!(
+            fn_keyword(syntax.tree()),
+            ("fn".to_owned(), expected.start_point)
+        );
+    }
+}
+
+/// Refuses to resolve one language, so its injections stay unresolved, and optionally sets
+/// `cancel` when a parse asks for the config of another.
+struct RefusingLoader<'a> {
+    loader: &'a TestLanguageLoader,
+    refused: &'static str,
+    cancel_at: Option<(Language, &'a AtomicBool)>,
+}
+
+impl LanguageLoader for RefusingLoader<'_> {
+    fn language_for_marker(&self, marker: InjectionLanguageMarker) -> Option<Language> {
+        let name: Cow<str> = match &marker {
+            InjectionLanguageMarker::Name(name) => Cow::Borrowed(name),
+            InjectionLanguageMarker::Match(text) => (*text).into(),
+            _ => Cow::Borrowed(""),
+        };
+        if name == self.refused {
+            return None;
+        }
+        self.loader.language_for_marker(marker)
+    }
+
+    fn get_config(&self, lang: Language) -> Option<&LanguageConfig> {
+        if let Some((language, cancel)) = self.cancel_at {
+            if lang == language {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.loader.get_config(lang)
+    }
+}
+
+/// A parse that fails before pruning leaves layers that no injection reaches any more, and their
+/// unresolved requests must not be reported.
+#[test]
+fn failed_parse_hides_unresolved_requests_of_orphaned_layers() {
+    let loader = TestLanguageLoader::new();
+    let markdown = loader.get("markdown");
+    let text = "```python\nx = 1\n```\n\n```html\n<style>p { color: red; }</style>\n```\n";
+    let refusing = RefusingLoader {
+        loader: &loader,
+        refused: "css",
+        cancel_at: None,
+    };
+    let mut syntax = Syntax::new(text.into(), markdown, PARSE_TIMEOUT, &refusing).unwrap();
+    let is_css = |injection: &UnresolvedInjection| {
+        injection.marker == OwnedInjectionLanguageMarker::Name("css".into())
+    };
+    assert!(syntax.unresolved_injections(u32::MAX).iter().any(is_css));
+
+    // Turning the html fence into a rust fence orphans the html layer.
+    // Cancelling once the rust layer asks for its config stops the parse before the python layer,
+    // so nothing prunes the orphan.
+    let at = text.find("html").unwrap() as u32;
+    let edited = text.replacen("html", "rust", 1);
+    syntax.edit(&[edit(at, at + 4, at + 4)]);
+    let cancel = AtomicBool::new(false);
+    let cancelling = RefusingLoader {
+        cancel_at: Some((loader.get("rust"), &cancel)),
+        ..refusing
+    };
+    let result = syntax.parse(
+        edited.as_str().into(),
+        PARSE_TIMEOUT,
+        Some(&cancel),
+        &cancelling,
+    );
+    assert_eq!(result, Err(Error::Cancelled));
+    assert!(
+        syntax
+            .layers
+            .iter()
+            .any(|(_, layer)| layer.language == loader.get("html")),
+        "the orphaned html layer was pruned, so this does not test anything"
+    );
+
+    // Only layers that the root still injects report requests, and none of them injects css.
+    assert!(!syntax.unresolved_injections(u32::MAX).iter().any(is_css));
 }
 
 #[test]
