@@ -106,12 +106,13 @@ impl Syntax {
                 .collect(),
         );
 
-        let deadline = Instant::now() + timeout;
+        // A Wasm guest in the browser has no clock, so its parse never times out.
+        let deadline = (!cfg!(target_arch = "wasm32")).then(|| Instant::now() + timeout);
         while let Some(layer) = queue.pop() {
             if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
                 return Err(Error::Cancelled);
             }
-            if Instant::now() >= deadline {
+            if expired(deadline) {
                 return Err(Error::Timeout);
             }
             let layer_data = self.layer_mut(layer);
@@ -184,7 +185,7 @@ impl LayerData {
         &mut self,
         parser: &mut Parser,
         source: RopeSlice,
-        deadline: Instant,
+        deadline: Option<Instant>,
         cancel: Option<&AtomicBool>,
         loader: &impl LanguageLoader,
     ) -> Result<Option<Vec<Range>>, Error> {
@@ -209,7 +210,7 @@ impl LayerData {
         let mut cancelled = false;
         let mut progress = |_: &_| {
             cancelled = cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
-            if cancelled || Instant::now() >= deadline {
+            if cancelled || expired(deadline) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -233,6 +234,10 @@ impl LayerData {
         self.parse_tree = Some(new_tree);
         Ok(changed)
     }
+}
+
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 fn tree_has_ranges(tree: &Tree, ranges: &[tree_sitter::Range]) -> bool {

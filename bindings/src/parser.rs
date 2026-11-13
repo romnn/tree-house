@@ -1,10 +1,13 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
+#[cfg(not(target_arch = "wasm32"))]
+use std::mem;
 use std::ops::ControlFlow;
 use std::os::raw::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
-use std::{fmt, mem, ptr};
+use std::{fmt, ptr};
 
 use regex_cursor::Cursor;
 
@@ -16,14 +19,17 @@ use crate::{Grammar, Input, IntoInput, Point, Range};
 enum ParserData {}
 
 #[clippy::msrv = "1.76.0"]
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static PARSER_CACHE: Cell<Option<RawParser>> = const { Cell::new(None) };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct RawParser {
     ptr: NonNull<ParserData>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for RawParser {
     fn drop(&mut self) {
         unsafe { ts_parser_delete(self.ptr) }
@@ -40,6 +46,7 @@ impl Parser {
     /// Create a new parser.
     #[must_use]
     pub fn new() -> Parser {
+        #[cfg(not(target_arch = "wasm32"))]
         let ptr = match PARSER_CACHE.take() {
             Some(cached) => {
                 let ptr = cached.ptr;
@@ -48,6 +55,8 @@ impl Parser {
             }
             None => unsafe { ts_parser_new() },
         };
+        #[cfg(target_arch = "wasm32")]
+        let ptr = unsafe { ts_parser_new() };
         Parser { ptr }
     }
 
@@ -230,7 +239,12 @@ unsafe impl Send for Parser {}
 
 impl Drop for Parser {
     fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         PARSER_CACHE.set(Some(RawParser { ptr: self.ptr }));
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ts_parser_delete(self.ptr);
+        }
     }
 }
 

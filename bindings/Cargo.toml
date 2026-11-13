@@ -19,7 +19,6 @@ tree-sitter-language = ["dep:tree-sitter-language"]
 [dependencies]
 ropey = { version = "1.6", default-features = false, optional=true }
 regex-cursor = "0.1.5"
-libloading = "0.8"
 thiserror = "2.0"
 tree-sitter-language = { version = "0.1.5", optional = true }
 # Provides the C runtime.
@@ -28,3 +27,6 @@ tree-sitter-language = { version = "0.1.5", optional = true }
 # The FFI declarations in `src` are checked against 0.27's `api.h`, and a new minor version may
 # change that ABI.
 tree-sitter = { version = ">=0.27.2, <0.28", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading = "0.8"
