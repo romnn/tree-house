@@ -5,6 +5,7 @@ use slab::Slab;
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tree_sitter::{IncompatibleGrammarError, Node, Pattern, Tree};
 
@@ -13,6 +14,7 @@ use crate::injections_query::PendingUnresolvedInjection;
 pub use crate::injections_query::{
     InjectionLanguageMarker, InjectionsQuery, OwnedInjectionLanguageMarker, UnresolvedInjection,
 };
+pub use crate::parse::Budget;
 use crate::parse::LayerUpdateFlags;
 pub use crate::query_iter::{CapturedMatch, QueryMatchIter, QueryMatchIterEvent};
 pub use crate::tree_cursor::TreeCursor;
@@ -135,6 +137,27 @@ impl Syntax {
         loader: &impl LanguageLoader,
         ranges: Vec<tree_sitter::Range>,
     ) -> Result<Self, Error> {
+        Self::new_with_ranges_and_cancel(source, language, timeout, None, loader, ranges)
+    }
+
+    /// Parses like [`Self::new_with_ranges`], but stops with [`Error::Cancelled`] once `cancel`
+    /// is set.
+    ///
+    /// An unrestricted root takes the one range [`Self::new`] passes: bytes `0..u32::MAX` from
+    /// [`Point::ZERO`](tree_sitter::Point::ZERO) to [`Point::MAX`](tree_sitter::Point::MAX).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the ranges, source, or grammar cannot be parsed, and
+    /// [`Error::Timeout`] or [`Error::Cancelled`] when the parse runs out of time or is cancelled.
+    pub fn new_with_ranges_and_cancel(
+        source: RopeSlice,
+        language: Language,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        loader: &impl LanguageLoader,
+        ranges: Vec<tree_sitter::Range>,
+    ) -> Result<Self, Error> {
         let root_layer = LayerData {
             parse_tree: None,
             language,
@@ -154,7 +177,9 @@ impl Syntax {
             edited: Vec::new(),
         };
 
-        syntax.parse(source, timeout, None, loader).map(|_| syntax)
+        syntax
+            .parse(source, timeout, cancel, loader)
+            .map(|_| syntax)
     }
 
     pub fn layer(&self, layer: Layer) -> &LayerData {

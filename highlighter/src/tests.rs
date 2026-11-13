@@ -16,7 +16,8 @@ use crate::fixtures::{check_highlighter_fixture, check_injection_fixture};
 use crate::highlighter::{Highlight, HighlightEvent, Highlighter};
 use crate::injections_query::{EditMap, InjectionLanguageMarker};
 use crate::{
-    Error, Language, Layer, LayerData, OwnedInjectionLanguageMarker, Syntax, UnresolvedInjection,
+    Budget, Error, Language, Layer, LayerData, OwnedInjectionLanguageMarker, Syntax,
+    UnresolvedInjection,
 };
 
 const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -2786,4 +2787,277 @@ fn highlighter_seek() {
             "highlights after seeking to {pos} ({anchor:?})"
         );
     }
+}
+
+/// A timeout for the budgeted highlighting tests that no test run comes near, so they stop only
+/// where they cancel.
+const AMPLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Counts config lookups and sets `cancel` once their number reaches `cancel_at`.
+struct CancelAfter<'a> {
+    loader: &'a TestLanguageLoader,
+    cancel_at: usize,
+    cancel: &'a AtomicBool,
+    lookups: Cell<usize>,
+}
+
+impl LanguageLoader for CancelAfter<'_> {
+    fn language_for_marker(&self, marker: InjectionLanguageMarker) -> Option<Language> {
+        self.loader.language_for_marker(marker)
+    }
+
+    fn get_config(&self, lang: Language) -> Option<&LanguageConfig> {
+        let lookups = self.lookups.get() + 1;
+        self.lookups.set(lookups);
+        if lookups >= self.cancel_at {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        self.loader.get_config(lang)
+    }
+}
+
+/// Advances `highlighter` until its next event is at or past `end`, and records every event with
+/// its offset.
+fn highlight_events<'a, 'tree: 'a, Loader: LanguageLoader>(
+    highlighter: &mut Highlighter<'a, 'tree, Loader>,
+    end: u32,
+) -> Vec<(u32, HighlightEvent, Vec<Highlight>)> {
+    let mut events = Vec::new();
+    while highlighter.next_event_offset() < end {
+        let offset = highlighter.next_event_offset();
+        let (event, highlights) = highlighter.advance();
+        events.push((offset, event, highlights.collect()));
+    }
+    events
+}
+
+/// A budget that has already run out stops the highlighter while it searches for its first
+/// event, so it reports no event and says why.
+#[test]
+fn spent_budget_stops_highlighter_construction() {
+    let loader = TestLanguageLoader::new();
+    let syntax = Syntax::new(
+        LAYERED_DOC.into(),
+        loader.get("markdown"),
+        AMPLE_TIMEOUT,
+        &loader,
+    )
+    .unwrap();
+    let budget = Budget::new(std::time::Duration::ZERO, None);
+    let highlighter =
+        Highlighter::new_with_budget(&syntax, LAYERED_DOC.into(), &loader, 0.., &budget);
+    assert_eq!(highlighter.halted(), Some(Error::Timeout));
+    assert_eq!(highlighter.next_event_offset(), u32::MAX);
+    assert_eq!(highlighter.active_highlights().len(), 0);
+}
+
+/// Cancelling in the middle of a long search that emits no event halts that search's query
+/// cursor, rather than letting it run to its next match first.
+#[test]
+fn cancel_stops_a_search_that_emits_few_events() {
+    const IDENTIFIERS: usize = 10_000;
+    let loader = TestLanguageLoader::new();
+    let rust = loader.get("rust");
+    // The macro's token tree is injected as rust, so the root layer drops the captures of the
+    // identifiers inside it one by one, in one search that emits no event.
+    let text = format!("m!({});\n", "a ".repeat(IDENTIFIERS));
+    let syntax = Syntax::new(text.as_str().into(), rust, AMPLE_TIMEOUT, &loader).unwrap();
+
+    // Each dropped capture looks up its config to check its predicates, so the cancel lands
+    // a few identifiers into the search, and the lookups count how far the search got.
+    let cancel = AtomicBool::new(false);
+    let counting = CancelAfter {
+        loader: &loader,
+        cancel_at: 20,
+        cancel: &cancel,
+        lookups: Cell::new(0),
+    };
+    let budget = Budget::new(AMPLE_TIMEOUT, Some(&cancel));
+    let mut highlighter =
+        Highlighter::new_with_budget(&syntax, text.as_str().into(), &counting, 0.., &budget);
+    let events = highlight_events(&mut highlighter, text.len() as u32);
+
+    // The cursor halts after a bounded amount of work, long before it has dropped the captures
+    // of every identifier, and the highlighter stops with it.
+    assert_eq!(highlighter.halted(), Some(Error::Cancelled));
+    let lookups = counting.lookups.get();
+    assert!(
+        lookups < IDENTIFIERS / 2,
+        "{lookups} config lookups for {IDENTIFIERS} identifiers"
+    );
+    assert!(events.len() < 10, "{} events", events.len());
+}
+
+/// Cancelling between events halts the highlighter at its next search: up to there it reports
+/// exactly the events of a highlighter without a budget, then it drops its highlights and
+/// reports no more.
+#[test]
+fn cancel_mid_iteration_halts_highlighter() {
+    let loader = TestLanguageLoader::new();
+    let syntax = Syntax::new(
+        LAYERED_DOC.into(),
+        loader.get("markdown"),
+        AMPLE_TIMEOUT,
+        &loader,
+    )
+    .unwrap();
+    let end = LAYERED_DOC.len() as u32;
+
+    // Count the lookups of a whole run to cancel halfway through the next one.
+    let cancel = AtomicBool::new(false);
+    let counting = CancelAfter {
+        loader: &loader,
+        cancel_at: usize::MAX,
+        cancel: &cancel,
+        lookups: Cell::new(0),
+    };
+    let full = highlight_events(
+        &mut Highlighter::new(&syntax, LAYERED_DOC.into(), &counting, 0..end),
+        end,
+    );
+    let cancelling = CancelAfter {
+        cancel_at: counting.lookups.get() / 2,
+        lookups: Cell::new(0),
+        ..counting
+    };
+    let budget = Budget::new(AMPLE_TIMEOUT, Some(&cancel));
+    let mut highlighter =
+        Highlighter::new_with_budget(&syntax, LAYERED_DOC.into(), &cancelling, 0..end, &budget);
+    let events = highlight_events(&mut highlighter, end);
+    assert_eq!(highlighter.halted(), Some(Error::Cancelled));
+    assert_eq!(highlighter.next_event_offset(), u32::MAX);
+
+    // The events before the halt match the full run's, and the halt drops every highlight at
+    // the offset of the full run's next event.
+    let ((offset, event, highlights), before) = events.split_last().unwrap();
+    assert!(
+        before.len() + 1 < full.len(),
+        "{} of {} events",
+        events.len(),
+        full.len()
+    );
+    assert_eq!(before, &full[..before.len()]);
+    assert_eq!(*offset, full[before.len()].0);
+    assert_eq!(*event, HighlightEvent::Refresh);
+    assert!(highlights.is_empty());
+}
+
+/// A budget that never runs out changes nothing: the highlighter reports exactly the events of
+/// one without a budget, and a budget that runs out after the end doesn't mark it halted.
+#[test]
+fn ample_budget_highlights_like_no_budget() {
+    let loader = TestLanguageLoader::new();
+    let syntax = Syntax::new(
+        LAYERED_DOC.into(),
+        loader.get("markdown"),
+        AMPLE_TIMEOUT,
+        &loader,
+    )
+    .unwrap();
+    let end = LAYERED_DOC.len() as u32;
+    let mut unbudgeted = Highlighter::new(&syntax, LAYERED_DOC.into(), &loader, 0..end);
+    let expected = highlight_events(&mut unbudgeted, end);
+
+    let cancel = AtomicBool::new(false);
+    let budget = Budget::new(AMPLE_TIMEOUT, Some(&cancel));
+    let mut budgeted =
+        Highlighter::new_with_budget(&syntax, LAYERED_DOC.into(), &loader, 0..end, &budget);
+    assert_eq!(highlight_events(&mut budgeted, end), expected);
+    assert_eq!(unbudgeted.halted(), None);
+    assert_eq!(budgeted.halted(), None);
+
+    // Advancing a highlighter that has run to its end searches no further, so a cancel that
+    // comes after it can't halt it.
+    while budgeted.next_event_offset() != u32::MAX {
+        budgeted.advance();
+    }
+    cancel.store(true, Ordering::Relaxed);
+    budgeted.advance();
+    assert_eq!(budgeted.halted(), None);
+}
+
+/// The first parse of a syntax stops once its cancel flag is set.
+#[test]
+fn cancelled_initial_parse() {
+    let loader = TestLanguageLoader::new();
+    let cancel = AtomicBool::new(true);
+    let result = Syntax::new_with_ranges_and_cancel(
+        LAYERED_DOC.into(),
+        loader.get("markdown"),
+        AMPLE_TIMEOUT,
+        Some(&cancel),
+        &loader,
+        vec![tree_sitter::Range::new(
+            Point::ZERO,
+            Point::MAX,
+            0,
+            u32::MAX,
+        )],
+    );
+    assert_eq!(result.err(), Some(Error::Cancelled));
+}
+
+/// Cancelling while the highlighter drops the buffered captures of one long match stops it
+/// there, although handing out buffered captures never polls the cursor's progress check.
+#[test]
+fn cancel_stops_dropping_buffered_captures() {
+    const IDENTIFIERS: usize = 2_000;
+    let mut loader = TestLanguageLoader::new();
+    // The one match ends only at the literal, so the cursor buffers the captures of every
+    // identifier before it hands out the first.
+    // They all lie in the token tree, which is injected as rust, so the root layer drops them
+    // one by one in a single search.
+    loader.overwrite_highlights(
+        "rust",
+        "(macro_invocation (token_tree . (identifier)+ @variable . (integer_literal) .))".into(),
+    );
+    loader.overwrite_locals("rust", String::new());
+    let rust = loader.get("rust");
+    let text = format!("m!({}0);\n", "a ".repeat(IDENTIFIERS));
+    let syntax = Syntax::new(text.as_str().into(), rust, AMPLE_TIMEOUT, &loader).unwrap();
+
+    // Each dropped capture looks up its config to check its predicates, so the cancel lands
+    // after a few captures, and the lookups count how many the highlighter went through.
+    let cancel = AtomicBool::new(false);
+    let counting = CancelAfter {
+        loader: &loader,
+        cancel_at: 20,
+        cancel: &cancel,
+        lookups: Cell::new(0),
+    };
+    let budget = Budget::new(AMPLE_TIMEOUT, Some(&cancel));
+    let mut highlighter =
+        Highlighter::new_with_budget(&syntax, text.as_str().into(), &counting, 0.., &budget);
+    highlight_events(&mut highlighter, text.len() as u32);
+
+    assert_eq!(highlighter.halted(), Some(Error::Cancelled));
+    let lookups = counting.lookups.get();
+    assert!(
+        lookups < 20 + 10,
+        "{lookups} config lookups for {IDENTIFIERS} buffered captures"
+    );
+}
+
+/// A budget that ran out stays out: clearing the cancel flag doesn't let a halted highlighter
+/// resume, not even when a seek starts it over.
+#[test]
+fn cleared_cancel_keeps_highlighter_halted() {
+    let loader = TestLanguageLoader::new();
+    let syntax = Syntax::new(
+        LAYERED_DOC.into(),
+        loader.get("markdown"),
+        AMPLE_TIMEOUT,
+        &loader,
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(true);
+    let budget = Budget::new(AMPLE_TIMEOUT, Some(&cancel));
+    let mut highlighter =
+        Highlighter::new_with_budget(&syntax, LAYERED_DOC.into(), &loader, 0.., &budget);
+    assert_eq!(highlighter.halted(), Some(Error::Cancelled));
+
+    cancel.store(false, Ordering::Relaxed);
+    highlighter.seek(0);
+    assert_eq!(highlighter.halted(), Some(Error::Cancelled));
+    assert_eq!(highlighter.next_event_offset(), u32::MAX);
 }

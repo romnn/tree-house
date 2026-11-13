@@ -8,7 +8,7 @@ use ropey::RopeSlice;
 
 use crate::{
     locals::{Scope, ScopeCursor},
-    Injection, Language, Layer, Range, Syntax, TREE_SITTER_MATCH_LIMIT,
+    Budget, Injection, Language, Layer, Range, Syntax, TREE_SITTER_MATCH_LIMIT,
 };
 use tree_sitter::{
     Capture, InactiveQueryCursor, Node, Pattern, Query, QueryCursor, QueryMatch, RopeInput,
@@ -53,6 +53,7 @@ pub(crate) trait IterStrategy<'a, 'tree>: Sized {
         scope_cursor: &mut ScopeCursor<'tree>,
         language: Language,
         loader: &Loader,
+        budget: Option<&Budget<'_>>,
     ) -> Option<Self::Peeked>;
 
     fn start_byte(peeked: &Self::Peeked) -> u32;
@@ -60,6 +61,16 @@ pub(crate) trait IterStrategy<'a, 'tree>: Sized {
     fn is_empty_range(peeked: &Self::Peeked) -> bool {
         Self::start_byte(peeked) == Self::end_byte(peeked)
     }
+}
+
+/// Whether `budget` has run out, checked before every capture a layer hands out.
+///
+/// A match that finishes late hands out all its buffered captures without the cursor doing the
+/// work that polls its progress check, and the iterator can drop or reject thousands of them in
+/// one search, so the progress check alone would not stop it.
+#[inline]
+fn out_of_budget(budget: Option<&Budget<'_>>) -> bool {
+    budget.is_some_and(|budget| budget.stopped().is_some())
 }
 
 pub(crate) struct CaptureStrategy;
@@ -73,8 +84,12 @@ impl<'a, 'tree> IterStrategy<'a, 'tree> for CaptureStrategy {
         scope_cursor: &mut ScopeCursor<'tree>,
         language: Language,
         loader: &Loader,
+        budget: Option<&Budget<'_>>,
     ) -> Option<Self::Peeked> {
         loop {
+            if out_of_budget(budget) {
+                return None;
+            }
             let mut cur = cursor.take()?;
             let (query_match, node_idx) = cur.next_matched_node()?;
             let node = query_match.matched_node(node_idx);
@@ -125,8 +140,12 @@ impl<'a, 'tree> IterStrategy<'a, 'tree> for MatchStrategy {
         scope_cursor: &mut ScopeCursor<'tree>,
         language: Language,
         loader: &Loader,
+        budget: Option<&Budget<'_>>,
     ) -> Option<Self::Peeked> {
         loop {
+            if out_of_budget(budget) {
+                return None;
+            }
             let mut cur = cursor.take()?;
             let query_match = cur.next_match()?;
 
@@ -181,6 +200,7 @@ impl<'a, 'tree, S: IterStrategy<'a, 'tree>> LayerIter<'a, 'tree, S> {
         &mut self,
         source: RopeSlice<'_>,
         loader: &Loader,
+        budget: Option<&Budget<'_>>,
     ) -> Option<&S::Peeked> {
         if self.peeked.is_none() {
             self.peeked = S::next_item(
@@ -189,6 +209,7 @@ impl<'a, 'tree, S: IterStrategy<'a, 'tree>> LayerIter<'a, 'tree, S> {
                 &mut self.scope_cursor,
                 self.language,
                 loader,
+                budget,
             );
         }
         self.peeked.as_ref()
@@ -218,6 +239,9 @@ struct QueryIterLayerManager<'a, 'tree, Loader, S: IterStrategy<'a, 'tree>, Laye
     active_injections: Vec<Injection>,
     /// Layers which are known to have no more captures.
     finished_layers: HashSet<Layer>,
+    /// The budget that halts every query cursor, and that stops the iterator handing out
+    /// captures once it runs out.
+    budget: Option<&'a Budget<'a>>,
 }
 
 impl<'a, 'tree: 'a, Loader, S, LayerState> QueryIterLayerManager<'a, 'tree, Loader, S, LayerState>
@@ -242,8 +266,20 @@ where
                         .get_query(layer.language)
                         .and_then(|query| Some((query, layer.tree()?.root_node())))
                         .map(|(query, node)| {
-                            InactiveQueryCursor::new(self.range.clone(), TREE_SITTER_MATCH_LIMIT)
-                                .execute_query(query, &node, RopeInput::new(self.src))
+                            let cursor = InactiveQueryCursor::new(
+                                self.range.clone(),
+                                TREE_SITTER_MATCH_LIMIT,
+                            );
+                            let input = RopeInput::new(self.src);
+                            match self.budget {
+                                Some(budget) => cursor.execute_query_with_options(
+                                    query,
+                                    &node,
+                                    input,
+                                    budget.query_options(),
+                                ),
+                                None => cursor.execute_query(query, &node, input),
+                            }
                         })
                 };
                 Box::new(ActiveLayer {
@@ -283,6 +319,7 @@ where
         src: RopeSlice<'a>,
         loader: Loader,
         range: impl RangeBounds<u32>,
+        budget: Option<&'a Budget<'a>>,
     ) -> Self {
         let start = match range.start_bound() {
             std::ops::Bound::Included(&i) => i,
@@ -310,6 +347,7 @@ where
             active_layers: HashMap::with_capacity(8),
             active_injections: Vec::with_capacity(8),
             finished_layers: HashSet::with_capacity(8),
+            budget,
         });
         Self {
             current_layer: layer_manager.init_layer(&injection),
@@ -424,7 +462,11 @@ where
             let next_item = self
                 .current_layer
                 .layer_iter
-                .peek(self.layer_manager.src, &self.layer_manager.loader)
+                .peek(
+                    self.layer_manager.src,
+                    &self.layer_manager.loader,
+                    self.layer_manager.budget,
+                )
                 .filter(|item| S::start_byte(item) <= self.current_injection.range.end);
 
             match (next_item, next_injection) {
@@ -483,7 +525,22 @@ where
         loader: Loader,
         range: impl RangeBounds<u32>,
     ) -> Self {
-        Self(BaseIter::new(syntax, src, loader, range))
+        Self::new_with_budget(syntax, src, loader, range, None)
+    }
+
+    /// Like [`Self::new`], but once `budget`, when given, runs out, every query cursor halts and
+    /// no layer hands out another capture.
+    ///
+    /// The iterator still enters and exits the remaining injections then, so the caller checks
+    /// the budget after each event and drops the event it found once the budget ran out.
+    pub(crate) fn new_with_budget(
+        syntax: &'tree Syntax,
+        src: RopeSlice<'a>,
+        loader: Loader,
+        range: impl RangeBounds<u32>,
+        budget: Option<&'a Budget<'a>>,
+    ) -> Self {
+        Self(BaseIter::new(syntax, src, loader, range, budget))
     }
 
     #[inline]
@@ -580,7 +637,7 @@ where
         loader: Loader,
         range: impl RangeBounds<u32>,
     ) -> Self {
-        Self(BaseIter::new(syntax, src, loader, range))
+        Self(BaseIter::new(syntax, src, loader, range, None))
     }
 
     #[inline]

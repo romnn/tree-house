@@ -266,19 +266,21 @@ impl LayerData {
     }
 }
 
-/// The deadline and cancel flag of one [`Syntax::parse`], which its tree parses and queries all
-/// stop at.
-pub(crate) struct Budget<'a> {
+/// A deadline and an optional cancel flag that a [`Syntax::parse`] or a
+/// [`Highlighter`](crate::highlighter::Highlighter) stops at, including inside a running query.
+///
+/// Everything run under one budget shares its deadline, so once it runs out it stays out.
+pub struct Budget<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     deadline: Instant,
     cancel: Option<&'a AtomicBool>,
-    /// Why a query halted, which leaves its results incomplete.
-    halted: Cell<Option<Exhausted>>,
+    /// Why the budget ran out, recorded the first time anything notices, so that it stays out.
+    spent: Cell<Option<Exhausted>>,
 }
 
 /// Why a [`Budget`] ran out.
 #[derive(Debug, Clone, Copy)]
-enum Exhausted {
+pub(crate) enum Exhausted {
     Cancelled,
     #[cfg(not(target_arch = "wasm32"))]
     Timeout,
@@ -295,23 +297,25 @@ impl From<Exhausted> for Error {
 }
 
 impl<'a> Budget<'a> {
-    /// A Wasm guest never reads the clock, so its parse never times out.
+    /// Returns a budget that runs out `timeout` from now, or once `cancel` is set.
     ///
+    /// A Wasm guest never reads the clock, so its budget never times out.
     /// This covers WASI guests too: one may run in a browser whose WASI host has no
     /// `clock_time_get`, while a native host such as wasmtime bounds the guest's run time itself.
     /// The clock stays out of the compiled guest, not only out of its run, because a host that
     /// lacks an import the module declares refuses to instantiate it.
-    pub(crate) fn new(timeout: Duration, cancel: Option<&'a AtomicBool>) -> Self {
+    pub fn new(timeout: Duration, cancel: Option<&'a AtomicBool>) -> Self {
         #[cfg(target_arch = "wasm32")]
         let _ = timeout;
         Budget {
             #[cfg(not(target_arch = "wasm32"))]
             deadline: Instant::now() + timeout,
             cancel,
-            halted: Cell::new(None),
+            spent: Cell::new(None),
         }
     }
 
+    /// Reads the cancel flag and the clock.
     fn exhausted(&self) -> Option<Exhausted> {
         if self
             .cancel
@@ -328,7 +332,7 @@ impl<'a> Budget<'a> {
 
     /// Fails once the parse is cancelled or past its deadline.
     pub(crate) fn check(&self) -> Result<(), Error> {
-        self.exhausted()
+        self.stopped()
             .map_or(Ok(()), |exhausted| Err(exhausted.into()))
     }
 
@@ -340,10 +344,19 @@ impl<'a> Budget<'a> {
     /// Checking before every cursor keeps a cancel or timeout from waiting for more than the one
     /// cursor that is running.
     pub(crate) fn checkpoint(&self) -> Result<(), Error> {
-        if let Some(exhausted) = self.halted.get() {
-            return Err(exhausted.into());
-        }
+        // A halted query recorded why the budget ran out, so the check covers it.
         self.check()
+    }
+
+    /// Returns why the budget ran out, or `None` while it has not.
+    ///
+    /// The first answer that it ran out is kept, so clearing the cancel flag afterwards doesn't
+    /// let anything under the budget resume.
+    pub(crate) fn stopped(&self) -> Option<Exhausted> {
+        if self.spent.get().is_none() {
+            self.spent.set(self.exhausted());
+        }
+        self.spent.get()
     }
 
     /// Options that halt a query once the budget runs out.
@@ -355,11 +368,8 @@ impl<'a> Budget<'a> {
 
 impl QueryProgress for Budget<'_> {
     fn progress(&self, _: &QueryCursorState) -> ControlFlow<()> {
-        match self.exhausted() {
-            Some(exhausted) => {
-                self.halted.set(Some(exhausted));
-                ControlFlow::Break(())
-            }
+        match self.stopped() {
+            Some(_) => ControlFlow::Break(()),
             None => ControlFlow::Continue(()),
         }
     }

@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use crate::config::{LanguageConfig, LanguageLoader};
 use crate::locals::ScopeCursor;
+use crate::parse::{Budget, Exhausted};
 use crate::query_iter::{MatchedNode, QueryIter, QueryIterEvent, QueryLoader};
-use crate::{Injection, Language, Layer, Syntax};
+use crate::{Error, Injection, Language, Layer, Syntax};
 use arc_swap::ArcSwap;
 use hashbrown::{HashMap, HashSet};
 use ropey::RopeSlice;
@@ -202,6 +203,10 @@ pub struct Highlighter<'a, 'tree, Loader: LanguageLoader> {
     // Also see `Self::advance_query_iter`.
     current_layer: Layer,
     layer_states: HashMap<Layer, LayerData>,
+    /// The budget that every search for query events, and every query cursor, stops at.
+    budget: Option<&'a Budget<'a>>,
+    /// Why the budget stopped the highlighter before the end of its range.
+    halted: Option<Exhausted>,
 }
 
 pub struct HighlightList<'a>(slice::Iter<'a, HighlightedNode>);
@@ -245,7 +250,34 @@ impl<'a, 'tree: 'a, Loader: LanguageLoader> Highlighter<'a, 'tree, Loader> {
         loader: &'a Loader,
         range: impl RangeBounds<u32>,
     ) -> Self {
-        let mut query = QueryIter::new(syntax, src, HighlightQueryLoader(loader), range);
+        Self::new_inner(syntax, src, loader, range, None)
+    }
+
+    /// Like [`Self::new`], but stops once `budget` runs out, even in the middle of a long search
+    /// for the next highlight.
+    ///
+    /// A highlighter that stops drops its highlights and reports no more events, so
+    /// [`Self::next_event_offset`] returns `u32::MAX`.
+    /// [`Self::halted`] tells that apart from reaching the end of the range.
+    pub fn new_with_budget(
+        syntax: &'tree Syntax,
+        src: RopeSlice<'a>,
+        loader: &'a Loader,
+        range: impl RangeBounds<u32>,
+        budget: &'a Budget<'a>,
+    ) -> Self {
+        Self::new_inner(syntax, src, loader, range, Some(budget))
+    }
+
+    fn new_inner(
+        syntax: &'tree Syntax,
+        src: RopeSlice<'a>,
+        loader: &'a Loader,
+        range: impl RangeBounds<u32>,
+        budget: Option<&'a Budget<'a>>,
+    ) -> Self {
+        let mut query =
+            QueryIter::new_with_budget(syntax, src, HighlightQueryLoader(loader), range, budget);
         let active_language = query.current_language();
         let active_config = query.loader().0.get_config(active_language);
         let mut res = Highlighter {
@@ -259,10 +291,18 @@ impl<'a, 'tree: 'a, Loader: LanguageLoader> Highlighter<'a, 'tree, Loader> {
             next_highlight_end: u32::MAX,
             next_highlight_start: 0,
             query,
+            budget,
+            halted: None,
         };
         res.set_active_config(active_config);
         res.advance_query_iter();
         res
+    }
+
+    /// Returns why the highlighter stopped before the end of its range: [`Error::Timeout`] or
+    /// [`Error::Cancelled`] once its budget ran out, and `None` while it has not stopped early.
+    pub fn halted(&self) -> Option<Error> {
+        self.halted.map(Error::from)
     }
 
     // Set the active language config and snapshot its lookup tables.
@@ -294,7 +334,7 @@ impl<'a, 'tree: 'a, Loader: LanguageLoader> Highlighter<'a, 'tree, Loader> {
         let syntax = self.query.syntax();
         let source = self.query.source();
         let loader = self.query.loader().0;
-        *self = Highlighter::new(syntax, source, loader, offset.min(end)..end);
+        *self = Highlighter::new_inner(syntax, source, loader, offset.min(end)..end, self.budget);
     }
 
     pub fn advance(&mut self) -> (HighlightEvent, HighlightList<'_>) {
@@ -316,6 +356,11 @@ impl<'a, 'tree: 'a, Loader: LanguageLoader> Highlighter<'a, 'tree, Loader> {
         let mut first_highlight = true;
         let mut local_ref_candidate: Option<(u32, Highlight)> = None;
         while self.next_highlight_start == pos {
+            // A query iterator that ran out has no events left, and searching it again would let
+            // a budget that ran out since mark a highlighter that finished as halted.
+            if self.next_query_event.is_none() {
+                break;
+            }
             let Some(query_event) = self.advance_query_iter() else {
                 break;
             };
@@ -352,6 +397,15 @@ impl<'a, 'tree: 'a, Loader: LanguageLoader> Highlighter<'a, 'tree, Loader> {
                     self.set_active_config(config);
                 }
             }
+        }
+        // Halted: the highlights end here, and no events follow.
+        if self.halted.is_some() {
+            self.active_highlights.clear();
+            self.next_highlight_end = u32::MAX;
+            return (
+                HighlightEvent::Refresh,
+                HighlightList(self.active_highlights.iter()),
+            );
         }
         // Commit any local reference candidate not cancelled by a discard pattern.
         if let Some((end, highlight)) = local_ref_candidate {
@@ -395,7 +449,8 @@ impl<'a, 'tree: 'a, Loader: LanguageLoader> Highlighter<'a, 'tree, Loader> {
         // hasn't occurred yet - so the current layer is the one the query iter was on _before_
         // `QueryIter::next`.
         self.current_layer = self.query.current_layer();
-        let event = replace(&mut self.next_query_event, self.query.next());
+        let next = self.search();
+        let event = replace(&mut self.next_query_event, next);
         // An edited tree that wasn't re-parsed can have overlapping nodes, so its events can go
         // backwards.
         self.next_highlight_start = self
@@ -404,6 +459,26 @@ impl<'a, 'tree: 'a, Loader: LanguageLoader> Highlighter<'a, 'tree, Loader> {
             .map_or(u32::MAX, |event| event.start_byte())
             .max(self.next_highlight_start);
         event
+    }
+
+    /// Finds the next query event, or nothing once the budget has run out.
+    ///
+    /// The budget is checked before the search and again after it, because a cursor that the
+    /// budget halts returns only the matches it finished, so the event found after it can't be
+    /// trusted.
+    fn search(&mut self) -> Option<QueryIterEvent<'tree, ()>> {
+        let Some(budget) = self.budget else {
+            return self.query.next();
+        };
+        if self.halted.is_none() {
+            self.halted = budget.stopped();
+        }
+        if self.halted.is_some() {
+            return None;
+        }
+        let event = self.query.next();
+        self.halted = budget.stopped();
+        event.filter(|_| self.halted.is_none())
     }
 
     fn process_highlight_end(&mut self, pos: u32) {
