@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use indexmap::{IndexMap, IndexSet};
 use skidder::Repo;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use tree_sitter::{Grammar, InputEdit, Point};
@@ -2569,6 +2569,184 @@ fn parse_after_cancel() {
         .parse(text.as_str().into(), PARSE_TIMEOUT, None, &loader)
         .unwrap();
     assert_matches_fresh(&loader, lang, &syntax, &text);
+}
+
+/// Sets `cancel` once the parse asks for the first injection's language, which happens while
+/// the injection query runs, and counts how often the parse asks.
+struct CancelAtFirstMarker<'a> {
+    loader: &'a TestLanguageLoader,
+    cancel: &'a AtomicBool,
+    markers: Cell<usize>,
+}
+
+impl LanguageLoader for CancelAtFirstMarker<'_> {
+    fn language_for_marker(&self, marker: InjectionLanguageMarker) -> Option<Language> {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.markers.set(self.markers.get() + 1);
+        self.loader.language_for_marker(marker)
+    }
+
+    fn get_config(&self, lang: Language) -> Option<&LanguageConfig> {
+        self.loader.get_config(lang)
+    }
+}
+
+/// A markdown document with `fences` rust code blocks, each one injection.
+fn fenced_doc(fences: usize) -> String {
+    (0..fences)
+        .map(|i| format!("para {i}\n\n```rust\nfn f{i}() -> u32 {{ {i} }}\n```\n\n"))
+        .collect()
+}
+
+/// Cancelling stops the injection query that is running instead of letting it finish, and the
+/// next parse still covers every region the cancelled one changed.
+#[test]
+fn cancel_halts_running_injection_query() {
+    const FENCES: usize = 2_000;
+    let mut loader = TestLanguageLoader::new();
+    // Only a fence with a language injects, so a fence without one matches nothing.
+    loader.overwrite_injections(
+        "markdown",
+        "(fenced_code_block (info_string (language) @injection.language) \
+         (code_fence_content) @injection.content)"
+            .to_owned(),
+    );
+    let lang = loader.get("markdown");
+
+    // A fence opener longer than any other runs to the end of the document and swallows the
+    // second half of the fences.
+    let edited = fenced_doc(FENCES);
+    let at = edited.find(&format!("para {}", FENCES / 2)).unwrap();
+    let mut text = edited.clone();
+    text.insert_str(at, "````\n");
+    let mut syntax = Syntax::new(text.as_str().into(), lang, PARSE_TIMEOUT, &loader).unwrap();
+
+    // Deleting the opener brings the swallowed fences back.
+    // The opener has no language, so no match touches the edit, and only the regions the
+    // re-parse changed reach those fences.
+    syntax.edit(&[edit(at as u32, at as u32 + 5, at as u32)]);
+    let cancel = AtomicBool::new(false);
+    let cancel_at = CancelAtFirstMarker {
+        loader: &loader,
+        cancel: &cancel,
+        markers: Cell::new(0),
+    };
+    let result = syntax.parse(
+        edited.as_str().into(),
+        PARSE_TIMEOUT,
+        Some(&cancel),
+        &cancel_at,
+    );
+
+    // The root's injection query halts soon after the cancel instead of resolving the language
+    // of every fence that came back.
+    assert_eq!(result, Err(Error::Cancelled));
+    let markers = cancel_at.markers.get();
+    assert!(
+        markers < FENCES / 20,
+        "the cancelled query resolved {markers} injection languages"
+    );
+
+    // The next parse re-queries the regions the cancelled parse changed, so the fences that came
+    // back get their injections.
+    syntax
+        .parse(edited.as_str().into(), PARSE_TIMEOUT, None, &loader)
+        .unwrap();
+    assert_matches_fresh(&loader, lang, &syntax, &edited);
+}
+
+/// Once cancelled, a narrowed re-query starts no further cursor, so it skips its remaining spans
+/// even though each of them alone is too short to reach a progress check.
+#[test]
+fn cancel_skips_the_remaining_query_cursors() {
+    const FENCES: usize = 200;
+    let loader = TestLanguageLoader::new();
+    let lang = loader.get("markdown");
+    let text = fenced_doc(FENCES);
+    let mut syntax = Syntax::new(text.as_str().into(), lang, PARSE_TIMEOUT, &loader).unwrap();
+
+    // An edit in every fence gives the root's injection query one short span per fence.
+    let anchors: Vec<String> = (0..FENCES).map(|i| format!("fn f{i}(")).collect();
+    let anchors: Vec<&str> = anchors.iter().map(String::as_str).collect();
+    let (edited, edits) = insert_after(&text, &anchors);
+    syntax.edit(&edits);
+    let cancel = AtomicBool::new(false);
+    let cancel_at = CancelAtFirstMarker {
+        loader: &loader,
+        cancel: &cancel,
+        markers: Cell::new(0),
+    };
+    let result = syntax.parse(
+        edited.as_str().into(),
+        PARSE_TIMEOUT,
+        Some(&cancel),
+        &cancel_at,
+    );
+
+    // The cursor that resolved the first fence's language is the last one the parse runs.
+    assert_eq!(result, Err(Error::Cancelled));
+    let markers = cancel_at.markers.get();
+    assert!(
+        markers < FENCES / 20,
+        "the cancelled query resolved {markers} injection languages"
+    );
+
+    // The next parse covers every edited fence.
+    syntax
+        .parse(edited.as_str().into(), PARSE_TIMEOUT, None, &loader)
+        .unwrap();
+    assert_matches_fresh(&loader, lang, &syntax, &edited);
+}
+
+/// Sleeps in every config lookup, so a parse takes longer the more layers it visits.
+struct SlowLoader<'a> {
+    loader: &'a TestLanguageLoader,
+    delay: std::time::Duration,
+    lookups: Cell<usize>,
+}
+
+impl LanguageLoader for SlowLoader<'_> {
+    fn language_for_marker(&self, marker: InjectionLanguageMarker) -> Option<Language> {
+        self.loader.language_for_marker(marker)
+    }
+
+    fn get_config(&self, lang: Language) -> Option<&LanguageConfig> {
+        std::thread::sleep(self.delay);
+        self.lookups.set(self.lookups.get() + 1);
+        self.loader.get_config(lang)
+    }
+}
+
+/// Many layers that are each quick to parse and query share one deadline, so together they run
+/// out of it and the parse stops long before it visits them all.
+#[test]
+fn many_cheap_layers_share_one_deadline() {
+    const FENCES: usize = 200;
+    let loader = TestLanguageLoader::new();
+    let lang = loader.get("markdown");
+    let text = fenced_doc(FENCES);
+    let slow = SlowLoader {
+        loader: &loader,
+        delay: std::time::Duration::from_millis(2),
+        lookups: Cell::new(0),
+    };
+
+    // Every layer looks up its config at least once, so visiting all of them sleeps for at least
+    // 400ms, while the deadline passes after at most 50 lookups.
+    // The parse checks the deadline before every layer and query cursor, so only the few lookups
+    // of the layer it is in can follow.
+    let result = Syntax::new(
+        text.as_str().into(),
+        lang,
+        std::time::Duration::from_millis(100),
+        &slow,
+    );
+    assert_eq!(result.err(), Some(Error::Timeout));
+    let lookups = slow.lookups.get();
+    assert!(
+        lookups < 50 + 10,
+        "{lookups} config lookups for {FENCES} layers"
+    );
 }
 
 #[test]

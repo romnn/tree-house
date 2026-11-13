@@ -14,8 +14,8 @@ use std::sync::LazyLock;
 use crate::config::{LanguageConfig, LanguageLoader};
 use crate::highlighter::Highlight;
 use crate::locals::Locals;
-use crate::parse::LayerUpdateFlags;
-use crate::{Injection, Language, Layer, LayerData, Range, Syntax, TREE_SITTER_MATCH_LIMIT};
+use crate::parse::{Budget, LayerUpdateFlags};
+use crate::{Error, Injection, Language, Layer, LayerData, Range, Syntax, TREE_SITTER_MATCH_LIMIT};
 use tree_sitter::{
     query::{self, InvalidPredicateError, UserPredicate},
     Capture, Grammar, InactiveQueryCursor, MatchedNodeIdx, Node, Pattern, Query, QueryMatch,
@@ -431,6 +431,7 @@ impl InjectionsQuery {
     /// ```
     /// is possible and will always result in iteration order [range1, range2].
     /// This case should be handled by the calling function
+    #[allow(clippy::too_many_arguments)]
     fn execute<'a, L: LanguageLoader, F: Fn(&Range) -> bool + 'a>(
         &'a self,
         node: &Node<'a>,
@@ -438,11 +439,17 @@ impl InjectionsQuery {
         loader: &'a L,
         range: Range,
         max_start_depth: u32,
+        budget: &'a Budget,
         keep_extent: F,
     ) -> impl Iterator<Item = InjectionQueryMatch<'a>> + use<'a, L, F> {
         let mut cursor = InactiveQueryCursor::new(range, TREE_SITTER_MATCH_LIMIT);
         cursor.set_max_start_depth(max_start_depth);
-        let mut cursor = cursor.execute_query(&self.injection_query, node, source);
+        let mut cursor = cursor.execute_query_with_options(
+            &self.injection_query,
+            node,
+            source,
+            budget.query_options(),
+        );
         let injection_content_capture = self.injection_content_capture.unwrap();
         let iter = iter::from_fn(move || loop {
             let (query_match, node_idx) = cursor.next_matched_node()?;
@@ -506,10 +513,12 @@ impl InjectionsQuery {
         })
     }
 
-    /// Runs the query over `spans`, after growing them with [`grow_spans`]. Returns the grown
-    /// spans, the anchors whose old injections are kept, and the matches. `language` returns the
-    /// language of an old injection's layer, or `None` for a combined layer.
+    /// Runs the query over `spans`, after growing them with [`grow_spans`].
+    /// `language` returns the language of an old injection's layer, or `None` for a combined
+    /// layer.
     /// `old_unresolved` holds the extents of the old unresolved matches.
+    ///
+    /// Fails when `budget` runs out before the matches are complete.
     #[allow(clippy::too_many_arguments)]
     fn execute_narrowed<'a, L: LanguageLoader>(
         &'a self,
@@ -521,7 +530,8 @@ impl InjectionsQuery {
         language: impl Fn(Layer) -> Option<Language>,
         parent_ranges: &[tree_sitter::Range],
         mut spans: Vec<Range>,
-    ) -> (Vec<Range>, Vec<Range>, Vec<InjectionQueryMatch<'a>>) {
+        budget: &'a Budget,
+    ) -> Result<Narrowed<'a>, Error> {
         let mut anchors = Vec::new();
         loop {
             let old_extents = old
@@ -536,28 +546,31 @@ impl InjectionsQuery {
                 old_extents,
                 &mut spans,
                 &mut anchors,
-            );
+                budget,
+            )?;
             // Each match lies inside a single span, so concatenating the results keeps them in order.
-            let matches: Vec<_> = spans
-                .iter()
-                .flat_map(|span| {
-                    let anchors = anchors.clone();
-                    self.execute(
-                        node,
-                        source,
-                        loader,
-                        span.clone(),
-                        u32::MAX,
-                        move |extent| !anchors.contains(extent),
-                    )
-                })
-                .collect();
+            let mut matches = Vec::new();
+            for span in &spans {
+                budget.checkpoint()?;
+                let anchors = anchors.clone();
+                matches.extend(self.execute(
+                    node,
+                    source,
+                    loader,
+                    span.clone(),
+                    u32::MAX,
+                    budget,
+                    move |extent| !anchors.contains(extent),
+                ));
+            }
+            budget.checkpoint()?;
             // `execute` sees the same matches as the pre-pass, so this cannot grow the spans
             // unless the two cursors hit the match limit differently.
             let mut escaped = matches
                 .iter()
                 .fold(false, |grew, mat| grew | absorb(&mut spans, &mat.extent));
             for anchor in &anchors {
+                budget.checkpoint()?;
                 // Unresolved matches are only kept by re-querying them.
                 if old_unresolved.contains(anchor)
                     || !self.anchor_holds(
@@ -569,14 +582,21 @@ impl InjectionsQuery {
                         &language,
                         parent_ranges,
                         &matches,
+                        budget,
                     )
                 {
                     absorb(&mut spans, anchor);
                     escaped = true;
                 }
             }
+            // A halted anchor check fails, so it may have grown the spans for nothing.
+            budget.checkpoint()?;
             if !escaped {
-                return (spans, anchors, matches);
+                return Ok(Narrowed {
+                    spans,
+                    anchors,
+                    matches,
+                });
             }
         }
     }
@@ -598,15 +618,22 @@ impl InjectionsQuery {
         language: impl Fn(Layer) -> Option<Language>,
         parent_ranges: &[tree_sitter::Range],
         requeried: &[InjectionQueryMatch],
+        budget: &Budget,
     ) -> bool {
         let Some((root, depth)) = anchor_root(node, extent, self.depth_spread) else {
             return false;
         };
         let target = extent.clone();
         let rerun: Vec<_> = self
-            .execute(&root, source, loader, 0..u32::MAX, depth, move |e| {
-                *e == target
-            })
+            .execute(
+                &root,
+                source,
+                loader,
+                0..u32::MAX,
+                depth,
+                budget,
+                move |e| *e == target,
+            )
             .collect();
         let overlaps = |mat: &InjectionQueryMatch| {
             requeried
@@ -635,6 +662,15 @@ impl InjectionsQuery {
             });
         rerun.eq(kept)
     }
+}
+
+/// The result of [`InjectionsQuery::execute_narrowed`].
+struct Narrowed<'a> {
+    /// The grown spans.
+    spans: Vec<Range>,
+    /// The anchors whose old injections are kept.
+    anchors: Vec<Range>,
+    matches: Vec<InjectionQueryMatch<'a>>,
 }
 
 /// Extents at least this long are not re-queried in full when a span only partly covers them.
@@ -700,6 +736,9 @@ pub(crate) fn match_extent(depths: &[Vec<(Capture, u32)>], query_match: &QueryMa
 ///
 /// A long extent that a span only partly covers goes into `anchors` instead. The caller re-runs
 /// just its matches and grows the spans over it if they changed.
+///
+/// Fails, leaving the spans partly grown, when `budget` runs out.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn grow_spans<'a>(
     query: &Query,
     depths: &[Vec<(Capture, u32)>],
@@ -708,7 +747,8 @@ pub(crate) fn grow_spans<'a>(
     old: impl Iterator<Item = &'a Range> + Clone,
     spans: &mut Vec<Range>,
     anchors: &mut Vec<Range>,
-) {
+    budget: &Budget,
+) -> Result<(), Error> {
     let mut take = |spans: &mut Vec<Range>, extent: &Range| {
         if extent.end - extent.start >= ANCHOR_MIN
             && intersects_any(spans, extent)
@@ -736,8 +776,9 @@ pub(crate) fn grow_spans<'a>(
             .flat_map(|span| [span.start..span.start + 1, span.end - 1..span.end])
             .collect();
         for edge in edges {
+            budget.checkpoint()?;
             let mut cursor = InactiveQueryCursor::new(edge, TREE_SITTER_MATCH_LIMIT)
-                .execute_query(query, node, source);
+                .execute_query_with_options(query, node, source, budget.query_options());
             while let Some(query_match) = cursor.next_match() {
                 // A match without captures (e.g. a disabled `local.reference`) produces nothing.
                 if query_match.matched_nodes().next().is_some() {
@@ -747,7 +788,7 @@ pub(crate) fn grow_spans<'a>(
         }
         if !grew {
             anchors.retain(|anchor| !contains_any(spans, anchor));
-            return;
+            return budget.checkpoint();
         }
     }
 }
@@ -807,29 +848,31 @@ impl Syntax {
         injections
     }
 
+    /// Fails, leaving the layer as it was, when `budget` runs out before the query completes.
     pub(crate) fn run_injection_query(
         &mut self,
         layer: Layer,
         source: RopeSlice<'_>,
         loader: &impl LanguageLoader,
+        budget: &Budget,
         mut parse_layer: impl FnMut(Layer),
         spans: Option<Vec<Range>>,
-    ) {
+    ) -> Result<(), Error> {
         let layer_data = &mut self.layer_mut(layer);
         let Some(LanguageConfig {
             injection_query: ref injections_query,
             ..
         }) = loader.get_config(layer_data.language)
         else {
-            return;
+            return Ok(());
         };
         if injections_query.injection_content_capture.is_none() {
-            return;
+            return Ok(());
         }
 
         if spans.as_ref().is_some_and(|spans| spans.is_empty()) {
             self.update_children(layer, &mut parse_layer);
-            return;
+            return Ok(());
         }
 
         // work around borrow checker
@@ -845,7 +888,7 @@ impl Syntax {
 
         // Only injections that intersect the spans are re-queried. Without spans, the whole layer is re-queried.
         let spans = spans.unwrap_or_else(|| std::iter::once(0..u32::MAX).collect());
-        let (spans, anchors, matches) = injections_query.execute_narrowed(
+        let narrowed = injections_query.execute_narrowed(
             &parse_tree.root_node(),
             source,
             loader,
@@ -857,7 +900,23 @@ impl Syntax {
             },
             &parent_ranges,
             spans,
+            budget,
         );
+        let Narrowed {
+            spans,
+            anchors,
+            matches,
+        } = match narrowed {
+            Ok(narrowed) => narrowed,
+            Err(err) => {
+                let layer_data = self.layer_mut(layer);
+                layer_data.ranges = parent_ranges;
+                layer_data.parse_tree = Some(parse_tree);
+                layer_data.injections = all_old;
+                layer_data.unresolved = old_unresolved;
+                return Err(err);
+            }
+        };
         // Old injections that intersect a span lie inside it and get replaced, unless they
         // belong to a kept anchor.
         let (old_in_span, retained): (Vec<_>, Vec<_>) =
@@ -1035,6 +1094,7 @@ impl Syntax {
         layer_data.injections = final_injections;
         layer_data.unresolved = unresolved;
         self.update_children(layer, &mut parse_layer);
+        Ok(())
     }
 
     /// Rebuilds the included ranges of the layer's children from its injections and queues

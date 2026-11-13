@@ -3,8 +3,9 @@ use core::slice;
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem;
-use std::ops::Range;
-use std::ptr::NonNull;
+use std::ops::{ControlFlow, Range};
+use std::os::raw::c_void;
+use std::ptr::{self, NonNull};
 
 use crate::node::NodeRaw;
 use crate::query::{Capture, Pattern, Query, QueryData};
@@ -28,6 +29,77 @@ pub struct QueryCursor<'a, 'tree, I: Input> {
     ptr: NonNull<QueryCursorData>,
     tree: PhantomData<&'tree Tree>,
     input: I,
+    /// The options the C cursor points at while it runs.
+    ///
+    /// They stay boxed at a fixed address until the cursor is dropped or reused.
+    /// The C cursor keeps the pointer after that, but only advancing calls the callback, and a
+    /// cursor is only advanced after its next `ts_query_cursor_exec`, which resets the options.
+    options: Option<Box<ProgressOptions<'a>>>,
+}
+
+/// The state of a running query, passed to its [`QueryProgress`].
+#[derive(Debug, Clone, Copy)]
+pub struct QueryCursorState {
+    /// The start of the node the cursor is at.
+    pub current_byte_offset: u32,
+}
+
+/// Decides whether a running query goes on; see [`QueryCursorOptions`].
+pub trait QueryProgress {
+    /// Called periodically while the query runs.
+    /// Returning [`ControlFlow::Break`] halts the query: the cursor still returns the matches that
+    /// had finished, then nothing more.
+    fn progress(&self, state: &QueryCursorState) -> ControlFlow<()>;
+}
+
+impl<F: Fn(&QueryCursorState) -> ControlFlow<()>> QueryProgress for F {
+    fn progress(&self, state: &QueryCursorState) -> ControlFlow<()> {
+        self(state)
+    }
+}
+
+/// Options for [`InactiveQueryCursor::execute_query_with_options`].
+///
+/// The progress check is shared rather than mutable, so one check can serve several cursors that
+/// are alive at the same time.
+#[derive(Clone, Copy)]
+pub struct QueryCursorOptions<'a> {
+    progress: &'a dyn QueryProgress,
+}
+
+impl<'a> QueryCursorOptions<'a> {
+    pub fn new(progress: &'a dyn QueryProgress) -> QueryCursorOptions<'a> {
+        QueryCursorOptions { progress }
+    }
+}
+
+/// [`QueryCursorOptions`] at the fixed address that `raw.payload` points into.
+struct ProgressOptions<'a> {
+    raw: RawQueryCursorOptions,
+    progress: &'a dyn QueryProgress,
+}
+
+impl<'a> ProgressOptions<'a> {
+    fn new(options: QueryCursorOptions<'a>) -> Box<Self> {
+        unsafe extern "C" fn progress_callback(state: NonNull<RawQueryCursorState>) -> bool {
+            let state = state.as_ref();
+            let progress: &&dyn QueryProgress = state.payload.cast().as_ref();
+            let state = QueryCursorState {
+                current_byte_offset: state.current_byte_offset,
+            };
+            progress.progress(&state).is_break()
+        }
+
+        let mut options = Box::new(ProgressOptions {
+            raw: RawQueryCursorOptions {
+                payload: None,
+                progress_callback: Some(progress_callback),
+            },
+            progress: options.progress,
+        });
+        options.raw.payload = NonNull::new(ptr::addr_of_mut!(options.progress).cast());
+        options
+    }
 }
 
 impl<'tree, I: Input> QueryCursor<'_, 'tree, I> {
@@ -117,9 +189,11 @@ impl<'tree, I: Input> QueryCursor<'_, 'tree, I> {
         }
     }
 
-    pub fn reuse(self) -> InactiveQueryCursor {
+    pub fn reuse(mut self) -> InactiveQueryCursor {
         let res = InactiveQueryCursor { ptr: self.ptr };
+        let options = self.options.take();
         mem::forget(self);
+        drop(options);
         res
     }
 }
@@ -213,6 +287,37 @@ impl InactiveQueryCursor {
             ptr,
             tree: PhantomData,
             input: input.into_input(),
+            options: None,
+        }
+    }
+
+    /// Like [`Self::execute_query`], but consults `options`' progress check while the query runs,
+    /// which can halt it.
+    #[doc(alias = "ts_query_cursor_exec_with_options")]
+    pub fn execute_query_with_options<'a, 'tree, I: IntoInput>(
+        self,
+        query: &'a Query,
+        node: &Node<'tree>,
+        input: I,
+        options: QueryCursorOptions<'a>,
+    ) -> QueryCursor<'a, 'tree, I::Input> {
+        let ptr = self.ptr;
+        let options = ProgressOptions::new(options);
+        unsafe {
+            ts_query_cursor_exec_with_options(
+                ptr.as_ptr(),
+                query.raw.as_ref(),
+                node.as_raw(),
+                &options.raw,
+            )
+        };
+        mem::forget(self);
+        QueryCursor {
+            query,
+            ptr,
+            tree: PhantomData,
+            input: input.into_input(),
+            options: Some(options),
         }
     }
 }
@@ -294,6 +399,23 @@ impl<'tree> QueryMatch<'_, 'tree> {
 }
 
 #[repr(C)]
+struct RawQueryCursorState {
+    /// The payload passed via `RawQueryCursorOptions`' `payload` field.
+    payload: NonNull<c_void>,
+    current_byte_offset: u32,
+}
+
+/// A function that accepts the current query cursor state and returns `true` when the query
+/// should halt.
+type QueryProgressCallback = unsafe extern "C" fn(state: NonNull<RawQueryCursorState>) -> bool;
+
+#[repr(C)]
+struct RawQueryCursorOptions {
+    payload: Option<NonNull<c_void>>,
+    progress_callback: Option<QueryProgressCallback>,
+}
+
+#[repr(C)]
 #[derive(Debug)]
 struct TSQueryCapture {
     node: NodeRaw,
@@ -351,6 +473,15 @@ extern "C" {
 
     /// Start running a given query on a given node.
     fn ts_query_cursor_exec(self_: *mut QueryCursorData, query: &QueryData, node: NodeRaw);
+    /// Start running a given query on a given node, with some options.
+    ///
+    /// The cursor keeps the pointer to `query_options` until it is executed again.
+    fn ts_query_cursor_exec_with_options(
+        self_: *mut QueryCursorData,
+        query: &QueryData,
+        node: NodeRaw,
+        query_options: *const RawQueryCursorOptions,
+    );
     /// Manage the maximum number of in-progress matches allowed by this query
     /// cursor.
     ///
@@ -376,9 +507,13 @@ extern "C" {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::ops::ControlFlow;
     use std::path::Path;
 
-    use crate::{Grammar, InactiveQueryCursor, Input, Parser, Query};
+    use crate::{
+        Grammar, InactiveQueryCursor, Input, Parser, Query, QueryCursorOptions, QueryCursorState,
+    };
 
     struct StrInput<'a> {
         src: &'a str,
@@ -440,5 +575,46 @@ mod tests {
             count += 1;
         }
         assert!(count > 0, "expected at least one match");
+    }
+
+    /// A progress check that breaks halts the query: the cursor returns the matches that had
+    /// finished and then nothing more, while one that continues sees every match.
+    #[test]
+    fn progress_check_halts_the_query() {
+        let grammar = python_grammar();
+        let query = Query::new(grammar, "(identifier) @name", |_, _| Ok(())).unwrap();
+        let src = "x = 1\n".repeat(5_000);
+        let mut parser = Parser::new();
+        parser.set_grammar(grammar).unwrap();
+        let tree = parser.parse(StrInput::new(&src), None).unwrap();
+        let root = tree.root_node();
+
+        let count_matches = |progress: &dyn Fn(&QueryCursorState) -> ControlFlow<()>| {
+            let mut cursor = InactiveQueryCursor::new(0..u32::MAX, u32::MAX)
+                .execute_query_with_options(
+                    &query,
+                    &root,
+                    StrInput::new(&src),
+                    QueryCursorOptions::new(&progress),
+                );
+            let mut count = 0;
+            while cursor.next_match().is_some() {
+                count += 1;
+            }
+            count
+        };
+
+        // A query that is allowed to go on is checked along the way and finds every identifier.
+        let checks = Cell::new(0);
+        let all = count_matches(&|_| {
+            checks.set(checks.get() + 1);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(all, 5_000);
+        assert!(checks.get() > 0, "the progress check was never consulted");
+
+        // A query that is told to stop at its first check ends long before the last identifier.
+        let halted = count_matches(&|_| ControlFlow::Break(()));
+        assert!(halted < all / 10, "{halted} of {all} matches after halting");
     }
 }

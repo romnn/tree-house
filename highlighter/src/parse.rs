@@ -1,10 +1,15 @@
+use std::cell::Cell;
 use std::mem::take;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 use ropey::RopeSlice;
-use tree_sitter::{ParseOptions, Parser, Tree};
+use tree_sitter::{
+    ParseOptions, Parser, QueryCursorOptions, QueryCursorState, QueryProgress, Tree,
+};
 
 use crate::config::LanguageLoader;
 use crate::injections_query::{merge_spans, EditMap};
@@ -125,15 +130,9 @@ impl Syntax {
                 .collect(),
         );
 
-        // A Wasm guest in the browser has no clock, so its parse never times out.
-        let deadline = (!cfg!(target_arch = "wasm32")).then(|| Instant::now() + timeout);
+        let budget = Budget::new(timeout, cancel);
         while let Some(layer) = queue.pop() {
-            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
-                return Err(Error::Cancelled);
-            }
-            if expired(deadline) {
-                return Err(Error::Timeout);
-            }
+            budget.check()?;
             let layer_data = self.layer_mut(layer);
             if layer_data.ranges.is_empty() {
                 // Skip re-parsing and querying layers without any ranges.
@@ -148,12 +147,14 @@ impl Syntax {
                 }
                 None => true,
             };
+            // The tree the re-parse starts from, which the changed regions are measured against.
+            let old_tree = reparse.then(|| layer_data.parse_tree.clone());
             // The regions to re-query. `None` re-queries everything.
             let spans = if reparse {
                 // Text edits can change a match without changing the structure (e.g. renaming
                 // an injected language), so the edits count as changed regions too.
                 layer_data
-                    .parse(&mut parser, source, deadline, cancel, loader)?
+                    .parse(&mut parser, source, &budget, loader)?
                     .map(|mut spans| {
                         spans.extend_from_slice(&edit_spans);
                         merge_spans(spans)
@@ -164,21 +165,33 @@ impl Syntax {
             if source.len_bytes() == 0 {
                 continue;
             }
-            self.run_injection_query(
+            let mut queried = self.run_injection_query(
                 layer,
                 source,
                 loader,
+                &budget,
                 |layer| queue.push(layer),
                 spans.clone(),
             );
-            // A theme change can enable skipped definitions without changing the tree. The scopes
-            // are then rebuilt from the cached captures.
-            let layer_data = self.layer(layer);
-            let locals_changed = loader
-                .get_config(layer_data.language)
-                .is_some_and(|config| layer_data.locals.configuration_changed(config));
-            if reparse || locals_changed {
-                self.run_local_query(layer, source, loader, spans);
+            if queried.is_ok() {
+                // A theme change can enable skipped definitions without changing the tree.
+                // The scopes are then rebuilt from the cached captures.
+                let layer_data = self.layer(layer);
+                let locals_changed = loader
+                    .get_config(layer_data.language)
+                    .is_some_and(|config| layer_data.locals.configuration_changed(config));
+                if reparse || locals_changed {
+                    queried = self.run_local_query(layer, source, loader, &budget, spans);
+                }
+            }
+            if let Err(err) = queried {
+                // The queries stopped before they covered the regions this re-parse changed.
+                // Putting back the tree those regions are measured against makes the next parse
+                // find them again.
+                if let Some(old_tree) = old_tree {
+                    self.layer_mut(layer).parse_tree = old_tree;
+                }
+                return Err(err);
             }
         }
 
@@ -208,8 +221,7 @@ impl LayerData {
         &mut self,
         parser: &mut Parser,
         source: RopeSlice,
-        deadline: Option<Instant>,
-        cancel: Option<&AtomicBool>,
+        budget: &Budget,
         loader: &impl LanguageLoader,
     ) -> Result<Option<Vec<Range>>, Error> {
         let Some(config) = loader.get_config(self.language) else {
@@ -230,22 +242,17 @@ impl LayerData {
             .as_ref()
             .filter(|tree| tree_has_ranges(tree, &self.ranges));
 
-        let mut cancelled = false;
-        let mut progress = |_: &_| {
-            cancelled = cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
-            if cancelled || expired(deadline) {
+        let mut stopped = None;
+        let mut progress = |_: &_| match budget.check() {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(err) => {
+                stopped = Some(err);
                 ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
             }
         };
         let new_tree = parser.parse_with_options(source, tree, ParseOptions::new(&mut progress));
         let Some(new_tree) = new_tree else {
-            return Err(if cancelled {
-                Error::Cancelled
-            } else {
-                Error::Timeout
-            });
+            return Err(stopped.unwrap_or(Error::Timeout));
         };
         let changed = tree.map(|old_tree| {
             old_tree
@@ -259,8 +266,103 @@ impl LayerData {
     }
 }
 
-fn expired(deadline: Option<Instant>) -> bool {
-    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+/// The deadline and cancel flag of one [`Syntax::parse`], which its tree parses and queries all
+/// stop at.
+pub(crate) struct Budget<'a> {
+    #[cfg(not(target_arch = "wasm32"))]
+    deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
+    /// Why a query halted, which leaves its results incomplete.
+    halted: Cell<Option<Exhausted>>,
+}
+
+/// Why a [`Budget`] ran out.
+#[derive(Debug, Clone, Copy)]
+enum Exhausted {
+    Cancelled,
+    #[cfg(not(target_arch = "wasm32"))]
+    Timeout,
+}
+
+impl From<Exhausted> for Error {
+    fn from(exhausted: Exhausted) -> Self {
+        match exhausted {
+            Exhausted::Cancelled => Error::Cancelled,
+            #[cfg(not(target_arch = "wasm32"))]
+            Exhausted::Timeout => Error::Timeout,
+        }
+    }
+}
+
+impl<'a> Budget<'a> {
+    /// A Wasm guest never reads the clock, so its parse never times out.
+    ///
+    /// This covers WASI guests too: one may run in a browser whose WASI host has no
+    /// `clock_time_get`, while a native host such as wasmtime bounds the guest's run time itself.
+    /// The clock stays out of the compiled guest, not only out of its run, because a host that
+    /// lacks an import the module declares refuses to instantiate it.
+    pub(crate) fn new(timeout: Duration, cancel: Option<&'a AtomicBool>) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = timeout;
+        Budget {
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline: Instant::now() + timeout,
+            cancel,
+            halted: Cell::new(None),
+        }
+    }
+
+    fn exhausted(&self) -> Option<Exhausted> {
+        if self
+            .cancel
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        {
+            return Some(Exhausted::Cancelled);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if Instant::now() >= self.deadline {
+            return Some(Exhausted::Timeout);
+        }
+        None
+    }
+
+    /// Fails once the parse is cancelled or past its deadline.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.exhausted()
+            .map_or(Ok(()), |exhausted| Err(exhausted.into()))
+    }
+
+    /// Fails if a query run with [`Self::query_options`] halted, because then its matches are
+    /// incomplete, or if the budget has run out since.
+    ///
+    /// A cursor consults its progress check only after a fixed amount of work, so a short one
+    /// can finish without noticing the budget ran out.
+    /// Checking before every cursor keeps a cancel or timeout from waiting for more than the one
+    /// cursor that is running.
+    pub(crate) fn checkpoint(&self) -> Result<(), Error> {
+        if let Some(exhausted) = self.halted.get() {
+            return Err(exhausted.into());
+        }
+        self.check()
+    }
+
+    /// Options that halt a query once the budget runs out.
+    /// Call [`Self::checkpoint`] before starting the query and before using its results.
+    pub(crate) fn query_options(&self) -> QueryCursorOptions<'_> {
+        QueryCursorOptions::new(self)
+    }
+}
+
+impl QueryProgress for Budget<'_> {
+    fn progress(&self, _: &QueryCursorState) -> ControlFlow<()> {
+        match self.exhausted() {
+            Some(exhausted) => {
+                self.halted.set(Some(exhausted));
+                ControlFlow::Break(())
+            }
+            None => ControlFlow::Continue(()),
+        }
+    }
 }
 
 /// Moves `range` through `edit` exactly like `ts_tree_edit` moves a tree's included ranges, so

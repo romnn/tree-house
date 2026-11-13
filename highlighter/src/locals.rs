@@ -13,7 +13,8 @@ use crate::highlighter::Highlight;
 use crate::injections_query::{
     absorb, anchor_root, grow_spans, intersects_any, match_extent, EditMap,
 };
-use crate::{LanguageConfig, LanguageLoader, Layer, Range, Syntax, TREE_SITTER_MATCH_LIMIT};
+use crate::parse::Budget;
+use crate::{Error, LanguageConfig, LanguageLoader, Layer, Range, Syntax, TREE_SITTER_MATCH_LIMIT};
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 pub struct Scope(u32);
@@ -251,13 +252,17 @@ pub struct ScopeData {
 impl Syntax {
     /// Rebuilds the layer's locals from its new tree. With `spans` (see
     /// [`Syntax::run_injection_query`]), only the captures intersecting them are re-queried.
+    ///
+    /// Fails, leaving the layer's captures as they were, when `budget` runs out before the query
+    /// completes.
     pub(crate) fn run_local_query(
         &mut self,
         layer: Layer,
         source: RopeSlice<'_>,
         loader: &impl LanguageLoader,
+        budget: &Budget,
         spans: Option<Vec<Range>>,
-    ) {
+    ) -> Result<(), Error> {
         let layer_data = &mut self.layer_mut(layer);
         let old = layer_data.locals.captures.take();
         let Some(LanguageConfig {
@@ -265,7 +270,7 @@ impl Syntax {
             ..
         }) = loader.get_config(layer_data.language)
         else {
-            return;
+            return Ok(());
         };
         let definition_captures = injection_query.local_definition_captures.load_full();
         if definition_captures.is_empty() {
@@ -273,7 +278,7 @@ impl Syntax {
                 configured_definitions: Some(definition_captures),
                 ..Locals::default()
             };
-            return;
+            return Ok(());
         }
 
         let root = layer_data.parse_tree.as_ref().unwrap().root_node();
@@ -282,34 +287,52 @@ impl Syntax {
         let captures = match (spans, old) {
             (Some(mut spans), Some(old)) => {
                 let mut anchors = Vec::new();
-                let new = loop {
-                    let old_extents = old.iter().map(|capture| &capture.extent);
-                    grow_spans(
-                        query,
-                        depths,
-                        &root,
-                        source,
-                        old_extents,
-                        &mut spans,
-                        &mut anchors,
-                    );
-                    let mut new = Vec::new();
-                    for span in &spans {
-                        let span = span.clone();
-                        query_captures(query, depths, &root, source, span, &anchors, &mut new);
-                    }
-                    let mut escaped = new.iter().fold(false, |grew, capture| {
-                        grew | absorb(&mut spans, &capture.extent)
-                    });
-                    for anchor in &anchors {
-                        let spread = injection_query.local_depth_spread;
-                        if !anchor_holds(query, depths, spread, &root, source, anchor, &old, &new) {
-                            absorb(&mut spans, anchor);
-                            escaped = true;
+                let mut requery = || -> Result<Vec<LocalCapture>, Error> {
+                    loop {
+                        let old_extents = old.iter().map(|capture| &capture.extent);
+                        grow_spans(
+                            query,
+                            depths,
+                            &root,
+                            source,
+                            old_extents,
+                            &mut spans,
+                            &mut anchors,
+                            budget,
+                        )?;
+                        let mut new = Vec::new();
+                        for span in &spans {
+                            budget.checkpoint()?;
+                            let span = span.clone();
+                            query_captures(
+                                query, depths, &root, source, span, &anchors, budget, &mut new,
+                            );
+                        }
+                        let mut escaped = new.iter().fold(false, |grew, capture| {
+                            grew | absorb(&mut spans, &capture.extent)
+                        });
+                        for anchor in &anchors {
+                            budget.checkpoint()?;
+                            let spread = injection_query.local_depth_spread;
+                            if !anchor_holds(
+                                query, depths, spread, &root, source, anchor, &old, &new, budget,
+                            ) {
+                                absorb(&mut spans, anchor);
+                                escaped = true;
+                            }
+                        }
+                        // A halted anchor check fails, so it may have grown the spans for nothing.
+                        budget.checkpoint()?;
+                        if !escaped {
+                            return Ok(new);
                         }
                     }
-                    if !escaped {
-                        break new;
+                };
+                let new = match requery() {
+                    Ok(new) => new,
+                    Err(err) => {
+                        layer_data.locals.captures = Some(old);
+                        return Err(err);
                     }
                 };
                 // Captures of the same node are either all kept or all re-queried, so the stable
@@ -322,17 +345,26 @@ impl Syntax {
                 captures.sort_by_key(|capture| capture.range.start);
                 captures
             }
-            _ => {
+            (_, old) => {
                 let mut captures = Vec::new();
-                query_captures(
-                    query,
-                    depths,
-                    &root,
-                    source,
-                    0..u32::MAX,
-                    &[],
-                    &mut captures,
-                );
+                let query_all = |captures: &mut Vec<LocalCapture>| {
+                    budget.checkpoint()?;
+                    query_captures(
+                        query,
+                        depths,
+                        &root,
+                        source,
+                        0..u32::MAX,
+                        &[],
+                        budget,
+                        captures,
+                    );
+                    budget.checkpoint()
+                };
+                if let Err(err) = query_all(&mut captures) {
+                    layer_data.locals.captures = old;
+                    return Err(err);
+                }
                 captures
             }
         };
@@ -374,10 +406,12 @@ impl Syntax {
         locals.configured_definitions = Some(definition_captures);
 
         layer_data.locals = locals;
+        Ok(())
     }
 }
 
 /// Appends the captures of the locals `query` intersecting `span`, in cursor order.
+#[allow(clippy::too_many_arguments)]
 fn query_captures(
     query: &Query,
     depths: &[Vec<(Capture, u32)>],
@@ -386,13 +420,14 @@ fn query_captures(
     span: Range,
     // Anchored extents (see `grow_spans`), whose captures are kept from the previous run.
     anchors: &[Range],
+    budget: &Budget,
     out: &mut Vec<LocalCapture>,
 ) {
     // A cursor skips zero-width captures at the very start of its range so widen the range by a byte.
     // Such captures still count as intersecting the span.
     let range = span.start.saturating_sub(1)..span.end.saturating_add(1);
-    let mut cursor =
-        InactiveQueryCursor::new(range, TREE_SITTER_MATCH_LIMIT).execute_query(query, root, source);
+    let mut cursor = InactiveQueryCursor::new(range, TREE_SITTER_MATCH_LIMIT)
+        .execute_query_with_options(query, root, source, budget.query_options());
     while let Some((query_match, node_idx)) = cursor.next_matched_node() {
         let matched_node = query_match.matched_node(node_idx);
         if !intersects_any(std::slice::from_ref(&span), &matched_node.node.byte_range()) {
@@ -424,6 +459,7 @@ fn anchor_holds(
     extent: &Range,
     old: &[LocalCapture],
     requeried: &[LocalCapture],
+    budget: &Budget,
 ) -> bool {
     let Some((root, depth)) = anchor_root(node, extent, spread) else {
         return false;
@@ -444,7 +480,8 @@ fn anchor_holds(
     }
     let mut cursor = InactiveQueryCursor::new(0..u32::MAX, TREE_SITTER_MATCH_LIMIT);
     cursor.set_max_start_depth(depth);
-    let mut cursor = cursor.execute_query(query, &root, source);
+    let mut cursor =
+        cursor.execute_query_with_options(query, &root, source, budget.query_options());
     let mut rerun = Vec::new();
     while let Some(query_match) = cursor.next_match() {
         if match_extent(depths, &query_match) == *extent {
