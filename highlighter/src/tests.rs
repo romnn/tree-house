@@ -15,7 +15,9 @@ use crate::config::{LanguageConfig, LanguageLoader};
 use crate::fixtures::{check_highlighter_fixture, check_injection_fixture};
 use crate::highlighter::{Highlight, HighlightEvent, Highlighter};
 use crate::injections_query::{EditMap, InjectionLanguageMarker};
-use crate::{Error, Language, Layer, LayerData, Syntax};
+use crate::{
+    Error, Language, Layer, LayerData, OwnedInjectionLanguageMarker, Syntax, UnresolvedInjection,
+};
 
 const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -856,14 +858,18 @@ fn assert_matches_fresh(loader: &TestLanguageLoader, lang: Language, syntax: &Sy
         incremental.2, fresh.2,
         "highlights diverged from a fresh parse of {text:?}"
     );
+    assert_eq!(
+        incremental.3, fresh.3,
+        "unresolved injections diverged from a fresh parse of {text:?}"
+    );
 }
 
-/// The layers (with their locals), injections and highlights of `syntax`.
+/// The layers (with their locals), injections, highlights and unresolved injections of `syntax`.
 fn render(
     loader: &TestLanguageLoader,
     syntax: &Syntax,
     text: &str,
-) -> (Vec<String>, String, String) {
+) -> (Vec<String>, String, String, Vec<UnresolvedInjection>) {
     use crate::fixtures::{highlighter_fixture, injections_fixture};
     let lang_name = |lang: Language| loader.languages.get_index(lang.idx()).unwrap().0.clone();
     let mut layers: Vec<String> = syntax
@@ -888,6 +894,7 @@ fn render(
         layers,
         injections_fixture("// ", loader, lang_name, syntax, text.into(), ..),
         highlighter_fixture("// ", loader, highlight_name, syntax, text.into(), ..),
+        syntax.unresolved_injections(u32::MAX),
     )
 }
 
@@ -1319,7 +1326,7 @@ fn injection_crossing_range_seams() {
     ];
     for (text, injections, highlights) in cases {
         let syntax = Syntax::new(text.into(), lang, PARSE_TIMEOUT, &loader).unwrap();
-        let (_, rendered_injections, rendered_highlights) = render(&loader, &syntax, text);
+        let (_, rendered_injections, rendered_highlights, _) = render(&loader, &syntax, text);
         assert_eq!(rendered_injections.trim_end(), injections.trim_end());
         assert_eq!(rendered_highlights.trim_end(), highlights.trim_end());
     }
@@ -1355,6 +1362,47 @@ fn narrowed_query_fence_language() {
         )
         .unwrap();
     assert_matches_fresh(&loader, lang, &syntax, t0);
+}
+
+#[test]
+fn unresolved_injection_outside_narrowed_query() {
+    let loader = TestLanguageLoader::new();
+    let lang = loader.get("markdown");
+    // The padding keeps the unresolved fence out of the span the edit re-queries, so the fence
+    // has to be kept and shifted rather than found again.
+    let pad = "filler paragraph\n\n".repeat(80);
+    let t0 = format!("first\n\n{pad}```zz\nlet x = 1;\n```\n");
+    let t1 = format!("first!\n\n{pad}```zz\nlet x = 1;\n```\n");
+    let pos = "first".len() as u32;
+    let mut syntax = Syntax::new(t0.as_str().into(), lang, PARSE_TIMEOUT, &loader).unwrap();
+    syntax
+        .update(
+            t1.as_str().into(),
+            PARSE_TIMEOUT,
+            &[edit(pos, pos, pos + 1)],
+            &loader,
+        )
+        .unwrap();
+
+    let marker = OwnedInjectionLanguageMarker::Match("zz".into());
+    let content_start = t1.find("let x").unwrap() as u32;
+    let unresolved = syntax.unresolved_injections(u32::MAX);
+    let [fence] = unresolved.as_slice() else {
+        panic!("expected only the fence to be unresolved: {unresolved:?}");
+    };
+    assert_eq!(fence.marker, marker);
+    assert!(!fence.combined);
+    assert_eq!(fence.ranges.first().unwrap().start, content_start);
+    // The marker end is shifted too, so the fence stays withheld until the marker is stable.
+    let marker_end = (t1.find("zz").unwrap() + 2) as u32;
+    let marker_ends: Vec<_> = syntax
+        .layers
+        .iter()
+        .flat_map(|(_, layer)| &layer.unresolved)
+        .flat_map(|injection| injection.marker_end_bytes())
+        .collect();
+    assert_eq!(marker_ends, [marker_end]);
+    assert_matches_fresh(&loader, lang, &syntax, &t1);
 }
 
 #[test]
