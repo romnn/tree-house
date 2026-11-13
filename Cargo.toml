@@ -1,3 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["bindings", "cli", "highlighter", "skidder"]
+
+# The bindings link the C runtime of romnn/tree-sitter, which carries the query extension they
+# call.
+# tree-sitter-language comes from the same repository, because two copies of it cannot be linked
+# into one build.
+[patch.crates-io]
+tree-sitter = { git = "https://github.com/romnn/tree-sitter", branch = "main" }
+tree-sitter-language = { git = "https://github.com/romnn/tree-sitter", branch = "main" }

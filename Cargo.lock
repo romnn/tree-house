@@ -624,8 +624,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter"
 version = "0.27.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37b2bed8f39a73439f3b0b7ed8f452be5d2911b5e9da69d352ef113bb7448fb8"
+source = "git+https://github.com/romnn/tree-sitter?branch=main#093870af4771d42537163edf7f0241ecfcdfb232"
 dependencies = [
  "cc",
  "regex",
@@ -637,8 +636,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-language"
 version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
+source = "git+https://github.com/romnn/tree-sitter?branch=main#093870af4771d42537163edf7f0241ecfcdfb232"
 
 [[package]]
 name = "twox-hash"
