@@ -338,6 +338,10 @@ impl<'a> Predicate<'a> {
         }
     }
 
+    pub fn capture_name(&self, i: usize) -> Result<&str, InvalidPredicateError> {
+        Ok(self.capture_arg(i)?.name(self.query))
+    }
+
     pub fn arg(&self, i: usize) -> PredicateArg {
         self.args[i].try_into().unwrap()
     }

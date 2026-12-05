@@ -36,8 +36,10 @@ pub struct InjectionProperties {
 /// content node's range, in bytes, such as `0 1 0 -1` to leave out a string's quotes.
 ///
 /// As in Neovim, the arguments are a row and a column for the start and for the end; only
-/// column offsets on the node's own rows are supported, so both rows must be zero.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+/// column offsets on the node's own rows are supported, so both rows must be zero, and only
+/// inward, so the range stays within the node: every check of which injections overlap and
+/// every re-run after an edit holds for it as for the node.
+#[derive(Clone, Copy, Default, Debug)]
 struct Offset {
     start: i32,
     end: i32,
@@ -47,7 +49,12 @@ impl Offset {
     /// Reads the predicate's arguments: the content capture and four integers.
     fn parse(predicate: &query::Predicate<'_>) -> Result<Self, InvalidPredicateError> {
         predicate.check_arg_count(5)?;
-        predicate.capture_arg(0)?;
+        let capture = predicate.capture_name(0)?;
+        if capture != "injection.content" {
+            return Err(InvalidPredicateError::Other {
+                msg: format!("#offset! moves @injection.content, not @{capture}").into(),
+            });
+        }
         let number = |i: usize| -> Result<i32, InvalidPredicateError> {
             let text = predicate.str_arg(i)?;
             text.parse().map_err(|_| InvalidPredicateError::Other {
@@ -60,16 +67,23 @@ impl Offset {
                 msg: "#offset! supports only column offsets: both row offsets must be 0".into(),
             });
         }
+        if start < 0 || end > 0 {
+            return Err(InvalidPredicateError::Other {
+                msg: "#offset! moves only inward: its start offset must be at least 0 and its \
+                      end offset at most 0"
+                    .into(),
+            });
+        }
         Ok(Self { start, end })
     }
 
-    /// `range` moved by the offset, empty where the offsets cross.
+    /// `range` moved inward by the offset, empty where the offsets cross.
     fn apply(self, range: Range) -> Range {
         let start = range.start.saturating_add_signed(self.start).min(range.end);
         let end = range
             .end
             .saturating_add_signed(self.end)
-            .clamp(start, range.end.max(start));
+            .clamp(start, range.end);
         start..end
     }
 }
@@ -179,6 +193,12 @@ pub struct InjectionQueryMatch<'tree> {
 }
 
 impl InjectionQueryMatch<'_> {
+    /// The range the match injects, the content node's moved by `#offset!`, which every
+    /// check of overlapping matches compares.
+    fn content_range(&self) -> Range {
+        self.offset.apply(self.node.byte_range())
+    }
+
     fn language(&self) -> Option<Language> {
         match self.target {
             InjectionTarget::Resolved(language) => Some(language),
@@ -509,7 +529,7 @@ impl InjectionsQuery {
                 query_match.remove();
                 continue;
             };
-            let range = query_match.matched_node(node_idx).node.byte_range();
+            let range = mat.content_range();
             if mat.last_match {
                 query_match.remove();
             }
@@ -532,7 +552,7 @@ impl InjectionsQuery {
             if res.include_children == IncludedChildren::None {
                 let mut fast_return = true;
                 while let Some(overlap) =
-                    iter.next_if(|mat| mat.node.byte_range() == res.node.byte_range())
+                    iter.next_if(|mat| mat.content_range() == res.content_range())
                 {
                     if overlap.include_children != IncludedChildren::None {
                         buf.push(overlap);
@@ -687,7 +707,7 @@ impl InjectionsQuery {
         let overlaps = |mat: &InjectionQueryMatch| {
             requeried
                 .iter()
-                .any(|other| ranges_intersect(&other.node.byte_range(), &mat.node.byte_range()))
+                .any(|other| ranges_intersect(&other.content_range(), &mat.content_range()))
         };
         if rerun
             .iter()
@@ -1017,7 +1037,7 @@ impl Syntax {
         let mut accepted_ranges: Vec<Range> = Vec::new();
         let mut combined_injections: HashMap<InjectionScope, Layer> = HashMap::with_capacity(32);
         for mat in matches {
-            let matched_node_range = mat.node.byte_range();
+            let matched_node_range = mat.content_range();
             let ranges: Vec<Range> = intersect_ranges(
                 mat.include_children,
                 mat.offset,

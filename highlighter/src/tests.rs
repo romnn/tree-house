@@ -348,15 +348,55 @@ fn offset_leaves_the_quotes_out_of_an_injection() {
     );
 }
 
-/// `#offset!` takes only column offsets: a row offset is refused when the query is read.
+/// `#offset!` moves only `@injection.content`, only by columns and only inward: anything else
+/// is refused when the query is read.
 #[test]
-fn offset_refuses_row_offsets() {
+fn offset_refuses_rows_outward_moves_and_other_captures() {
     let loader = TestLanguageLoader::new();
     let grammar = loader.get_config(loader.get("rust")).unwrap().grammar;
-    let query = r#"((string_literal) @injection.content
+    let error = |offset: &str| {
+        let query = format!(
+            r#"((string_literal) @injection.content @other
  (#set! injection.language "rust")
- (#offset! @injection.content 1 0 0 0))"#;
-    assert!(crate::InjectionsQuery::new(grammar, query, "").is_err());
+ (#offset! {offset}))"#
+        );
+        crate::InjectionsQuery::new(grammar, &query, "")
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    };
+    assert!(error("@injection.content 1 0 0 0").contains("row offsets"));
+    assert!(error("@injection.content 0 -1 0 0").contains("inward"));
+    assert!(error("@injection.content 0 0 0 1").contains("inward"));
+    assert!(error("@other 0 1 0 -1").contains("@injection.content"));
+    assert_eq!(error("@injection.content 0 1 0 -1"), "");
+}
+
+/// Injections whose `#offset!` moves them apart both keep their place, though their nodes
+/// overlap: here an array injected up to its first element's `a`, and that element from its
+/// `b`, so overlaps are judged by the moved ranges, not the nodes'.
+#[test]
+fn offset_ranges_decide_overlaps() {
+    let mut loader = TestLanguageLoader::new();
+    loader.overwrite_injections(
+        "rust",
+        r#"((array_expression) @injection.content
+ (#set! injection.language "comment")
+ (#set! injection.include-children)
+ (#offset! @injection.content 0 0 0 -9))
+
+((string_literal) @injection.content
+ (#set! injection.language "comment")
+ (#set! injection.include-children)
+ (#offset! @injection.content 0 2 0 0))"#
+            .to_string(),
+    );
+    let input = r#"const A: [&str; 2] = ["ab", "cd"];"#;
+    let syntax = Syntax::new(input.into(), loader.get("rust"), PARSE_TIMEOUT, &loader).unwrap();
+    let layers = |at: usize| syntax.layers_for_byte_range(at as u32, at as u32).count();
+    let array = input.rfind('[').unwrap();
+    assert_eq!(layers(array + 2), 2, "the array up to the `a` is injected");
+    assert_eq!(layers(array + 3), 2, "the element from its `b` is injected");
 }
 
 #[test]
