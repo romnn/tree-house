@@ -552,7 +552,7 @@ impl InjectionsQuery {
             if res.include_children == IncludedChildren::None {
                 let mut fast_return = true;
                 while let Some(overlap) =
-                    iter.next_if(|mat| mat.content_range() == res.content_range())
+                    iter.next_if(|mat| mat.node.byte_range() == res.node.byte_range())
                 {
                     if overlap.include_children != IncludedChildren::None {
                         buf.push(overlap);

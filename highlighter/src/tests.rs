@@ -399,6 +399,36 @@ fn offset_ranges_decide_overlaps() {
     assert_eq!(layers(array + 3), 2, "the element from its `b` is injected");
 }
 
+/// Of two patterns that inject the same node, the later one wins, whatever `#offset!` trims
+/// each to: here the later one's `bc` over the earlier one's `ab`.
+#[test]
+fn offset_keeps_the_later_pattern_of_one_node() {
+    let mut loader = TestLanguageLoader::new();
+    loader.overwrite_injections(
+        "rust",
+        r#"((string_literal) @injection.content
+ (#set! injection.language "comment")
+ (#set! injection.include-children)
+ (#offset! @injection.content 0 1 0 -2))
+
+((string_literal) @injection.content
+ (#set! injection.language "comment")
+ (#set! injection.include-children)
+ (#offset! @injection.content 0 2 0 -1))"#
+            .to_string(),
+    );
+    let input = r#"const S: &str = "abc";"#;
+    let syntax = Syntax::new(input.into(), loader.get("rust"), PARSE_TIMEOUT, &loader).unwrap();
+    let layers = |at: usize| syntax.layers_for_byte_range(at as u32, at as u32).count();
+    let open = input.find('"').unwrap();
+    assert_eq!(
+        layers(open + 1),
+        1,
+        "the earlier pattern's `a` is not injected"
+    );
+    assert_eq!(layers(open + 3), 2, "the later pattern's `c` is");
+}
+
 #[test]
 fn layers_for_byte_range_injection_boundary() {
     let mut loader = TestLanguageLoader::new();
