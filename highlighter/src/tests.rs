@@ -315,6 +315,50 @@ pub fn hello() {}";
     assert_injection("markdown-inline", &["rust", "markdown", "markdown-inline"]);
 }
 
+/// `#offset!` moves the injected range inside the content node, so a string injected without
+/// its quotes leaves them to the outer layer.
+#[test]
+fn offset_leaves_the_quotes_out_of_an_injection() {
+    let mut loader = TestLanguageLoader::new();
+    loader.overwrite_injections(
+        "rust",
+        r#"((string_literal) @injection.content
+ (#set! injection.language "rust")
+ (#set! injection.include-children)
+ (#offset! @injection.content 0 1 0 -1))"#
+            .to_string(),
+    );
+    let input = r#"const S: &str = "fn inner() {}";"#;
+    let syntax = Syntax::new(input.into(), loader.get("rust"), PARSE_TIMEOUT, &loader).unwrap();
+    // How many layers hold the byte at `at`.
+    let layers = |at: usize| syntax.layers_for_byte_range(at as u32, at as u32).count();
+    let open = input.find('"').unwrap();
+    let close = input.rfind('"').unwrap();
+    assert_eq!(
+        layers(open),
+        1,
+        "the opening quote is the outer layer's alone"
+    );
+    assert_eq!(layers(open + 1), 2, "the content's first byte is injected");
+    assert_eq!(layers(close - 1), 2, "the content's last byte is injected");
+    assert_eq!(
+        layers(close),
+        1,
+        "the closing quote is the outer layer's alone"
+    );
+}
+
+/// `#offset!` takes only column offsets: a row offset is refused when the query is read.
+#[test]
+fn offset_refuses_row_offsets() {
+    let loader = TestLanguageLoader::new();
+    let grammar = loader.get_config(loader.get("rust")).unwrap().grammar;
+    let query = r#"((string_literal) @injection.content
+ (#set! injection.language "rust")
+ (#offset! @injection.content 1 0 0 0))"#;
+    assert!(crate::InjectionsQuery::new(grammar, query, "").is_err());
+}
+
 #[test]
 fn layers_for_byte_range_injection_boundary() {
     let mut loader = TestLanguageLoader::new();

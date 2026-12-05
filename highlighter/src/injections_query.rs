@@ -29,6 +29,49 @@ pub struct InjectionProperties {
     include_children: IncludedChildren,
     language: Option<Box<str>>,
     combined: bool,
+    offset: Offset,
+}
+
+/// How far `(#offset! @injection.content 0 start 0 end)` moves the start and the end of the
+/// content node's range, in bytes, such as `0 1 0 -1` to leave out a string's quotes.
+///
+/// As in Neovim, the arguments are a row and a column for the start and for the end; only
+/// column offsets on the node's own rows are supported, so both rows must be zero.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Offset {
+    start: i32,
+    end: i32,
+}
+
+impl Offset {
+    /// Reads the predicate's arguments: the content capture and four integers.
+    fn parse(predicate: &query::Predicate<'_>) -> Result<Self, InvalidPredicateError> {
+        predicate.check_arg_count(5)?;
+        predicate.capture_arg(0)?;
+        let number = |i: usize| -> Result<i32, InvalidPredicateError> {
+            let text = predicate.str_arg(i)?;
+            text.parse().map_err(|_| InvalidPredicateError::Other {
+                msg: format!("argument {i} of #offset! must be an integer, got {text:?}").into(),
+            })
+        };
+        let (start_row, start, end_row, end) = (number(1)?, number(2)?, number(3)?, number(4)?);
+        if start_row != 0 || end_row != 0 {
+            return Err(InvalidPredicateError::Other {
+                msg: "#offset! supports only column offsets: both row offsets must be 0".into(),
+            });
+        }
+        Ok(Self { start, end })
+    }
+
+    /// `range` moved by the offset, empty where the offsets cross.
+    fn apply(self, range: Range) -> Range {
+        let start = range.start.saturating_add_signed(self.start).min(range.end);
+        let end = range
+            .end
+            .saturating_add_signed(self.end)
+            .clamp(start, range.end.max(start));
+        start..end
+    }
 }
 
 /// An indicator in the document or query source file which used by the loader to know which
@@ -125,6 +168,7 @@ struct PendingUnresolvedRange {
 #[derive(Clone, Debug)]
 pub struct InjectionQueryMatch<'tree> {
     include_children: IncludedChildren,
+    offset: Offset,
     target: InjectionTarget,
     group: Option<MatchGroup>,
     node: Node<'tree>,
@@ -249,6 +293,10 @@ impl InjectionsQuery {
                     key: "injection.combined",
                     val: None,
                 } => injection_properties.entry(pattern).or_default().combined = true,
+                UserPredicate::Other(predicate) if predicate.name() == "offset!" => {
+                    injection_properties.entry(pattern).or_default().offset =
+                        Offset::parse(&predicate)?;
+                }
                 predicate => {
                     return Err(InvalidPredicateError::unknown(predicate));
                 }
@@ -410,6 +458,7 @@ impl InjectionsQuery {
             target,
             group,
             include_children: properties.map(|p| p.include_children).unwrap_or_default(),
+            offset: properties.map(|p| p.offset).unwrap_or_default(),
             last_match: last_content_node == node_idx,
             pattern: query_match.pattern(),
             extent: match_extent(&self.capture_depths, query_match),
@@ -647,8 +696,13 @@ impl InjectionsQuery {
             return false;
         }
         let rerun = rerun.iter().flat_map(|mat| {
-            intersect_ranges(mat.include_children, mat.node.clone(), parent_ranges)
-                .map(|range| (range, mat.language(), mat.pattern))
+            intersect_ranges(
+                mat.include_children,
+                mat.offset,
+                mat.node.clone(),
+                parent_ranges,
+            )
+            .map(|range| (range, mat.language(), mat.pattern))
         });
         let kept = old
             .iter()
@@ -964,8 +1018,13 @@ impl Syntax {
         let mut combined_injections: HashMap<InjectionScope, Layer> = HashMap::with_capacity(32);
         for mat in matches {
             let matched_node_range = mat.node.byte_range();
-            let ranges: Vec<Range> =
-                intersect_ranges(mat.include_children, mat.node.clone(), &parent_ranges).collect();
+            let ranges: Vec<Range> = intersect_ranges(
+                mat.include_children,
+                mat.offset,
+                mat.node.clone(),
+                &parent_ranges,
+            )
+            .collect();
             if ranges.is_empty() {
                 continue;
             }
@@ -1268,10 +1327,11 @@ fn insert_ranges(accepted_ranges: &mut Vec<Range>, insert_position: usize, range
 
 fn intersect_ranges<'tree, 'p>(
     include_children: IncludedChildren,
+    offset: Offset,
     node: Node<'tree>,
     parent_ranges: &'p [tree_sitter::Range],
 ) -> impl Iterator<Item = Range> + use<'tree, 'p> {
-    let range = node.byte_range();
+    let range = offset.apply(node.byte_range());
     let i = parent_ranges.partition_point(|parent_range| parent_range.end_byte <= range.start);
     let parent_ranges = parent_ranges[i..]
         .iter()
