@@ -400,33 +400,31 @@ fn offset_ranges_decide_overlaps() {
 }
 
 /// Of two patterns that inject the same node, the later one wins, whatever `#offset!` trims
-/// each to: here the later one's `bc` over the earlier one's `ab`.
+/// each to: here the later one's `34` over the earlier one's `23` of `12345`.
 #[test]
 fn offset_keeps_the_later_pattern_of_one_node() {
     let mut loader = TestLanguageLoader::new();
     loader.overwrite_injections(
         "rust",
-        r#"((string_literal) @injection.content
+        r#"((integer_literal) @injection.content
  (#set! injection.language "comment")
- (#set! injection.include-children)
  (#offset! @injection.content 0 1 0 -2))
 
-((string_literal) @injection.content
+((integer_literal) @injection.content
  (#set! injection.language "comment")
- (#set! injection.include-children)
  (#offset! @injection.content 0 2 0 -1))"#
             .to_string(),
     );
-    let input = r#"const S: &str = "abc";"#;
+    let input = "const N: u32 = 12345;";
     let syntax = Syntax::new(input.into(), loader.get("rust"), PARSE_TIMEOUT, &loader).unwrap();
     let layers = |at: usize| syntax.layers_for_byte_range(at as u32, at as u32).count();
-    let open = input.find('"').unwrap();
+    let number = input.find('1').unwrap();
     assert_eq!(
-        layers(open + 1),
+        layers(number + 1),
         1,
-        "the earlier pattern's `a` is not injected"
+        "the earlier pattern's `2` is not injected"
     );
-    assert_eq!(layers(open + 3), 2, "the later pattern's `c` is");
+    assert_eq!(layers(number + 3), 2, "the later pattern's `4` is");
 }
 
 #[test]
