@@ -104,6 +104,16 @@ impl Syntax {
         cancel: Option<&AtomicBool>,
         loader: &impl LanguageLoader,
     ) -> Result<(), Error> {
+        self.parse_with_budget(source, &Budget::new(timeout, cancel), loader)
+    }
+
+    /// Parses like [`Self::parse`], but stops once `budget` runs out.
+    pub(crate) fn parse_with_budget(
+        &mut self,
+        source: RopeSlice,
+        budget: &Budget,
+        loader: &impl LanguageLoader,
+    ) -> Result<(), Error> {
         // size limit of 512MiB, TS just cannot handle files this big (too
         // slow). Furthermore, TS uses 32 (signed) bit indices so this limit
         // must never be raised above 2GiB
@@ -130,7 +140,6 @@ impl Syntax {
                 .collect(),
         );
 
-        let budget = Budget::new(timeout, cancel);
         while let Some(layer) = queue.pop() {
             budget.check()?;
             let layer_data = self.layer_mut(layer);
@@ -154,7 +163,7 @@ impl Syntax {
                 // Text edits can change a match without changing the structure (e.g. renaming
                 // an injected language), so the edits count as changed regions too.
                 layer_data
-                    .parse(&mut parser, source, &budget, loader)?
+                    .parse(&mut parser, source, budget, loader)?
                     .map(|mut spans| {
                         spans.extend_from_slice(&edit_spans);
                         merge_spans(spans)
@@ -169,7 +178,7 @@ impl Syntax {
                 layer,
                 source,
                 loader,
-                &budget,
+                budget,
                 |layer| queue.push(layer),
                 spans.clone(),
             );
@@ -181,7 +190,7 @@ impl Syntax {
                     .get_config(layer_data.language)
                     .is_some_and(|config| layer_data.locals.configuration_changed(config));
                 if reparse || locals_changed {
-                    queried = self.run_local_query(layer, source, loader, &budget, spans);
+                    queried = self.run_local_query(layer, source, loader, budget, spans);
                 }
             }
             if let Err(err) = queried {
@@ -266,23 +275,31 @@ impl LayerData {
     }
 }
 
-/// A deadline and an optional cancel flag that a [`Syntax::parse`] or a
+/// A limit and an optional cancel flag that a [`Syntax::parse`] or a
 /// [`Highlighter`](crate::highlighter::Highlighter) stops at, including inside a running query.
 ///
-/// Everything run under one budget shares its deadline, so once it runs out it stays out.
+/// The limit is a deadline on the clock, or a check the caller supplies.
+/// Everything run under one budget shares its limit, so once it runs out it stays out.
 pub struct Budget<'a> {
-    #[cfg(not(target_arch = "wasm32"))]
-    deadline: Instant,
+    limit: Limit<'a>,
     cancel: Option<&'a AtomicBool>,
     /// Why the budget ran out, recorded the first time anything notices, so that it stays out.
     spent: Cell<Option<Exhausted>>,
+}
+
+/// When a [`Budget`] runs out of time.
+enum Limit<'a> {
+    /// Once the clock passes this moment.
+    #[cfg(not(target_arch = "wasm32"))]
+    Deadline(Instant),
+    /// Once the check returns `true`.
+    Check(&'a (dyn Fn() -> bool + Sync)),
 }
 
 /// Why a [`Budget`] ran out.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Exhausted {
     Cancelled,
-    #[cfg(not(target_arch = "wasm32"))]
     Timeout,
 }
 
@@ -290,7 +307,6 @@ impl From<Exhausted> for Error {
     fn from(exhausted: Exhausted) -> Self {
         match exhausted {
             Exhausted::Cancelled => Error::Cancelled,
-            #[cfg(not(target_arch = "wasm32"))]
             Exhausted::Timeout => Error::Timeout,
         }
     }
@@ -305,17 +321,37 @@ impl<'a> Budget<'a> {
     /// The clock stays out of the compiled guest, not only out of its run, because a host that
     /// lacks an import the module declares refuses to instantiate it.
     pub fn new(timeout: Duration, cancel: Option<&'a AtomicBool>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let limit = Limit::Deadline(Instant::now() + timeout);
         #[cfg(target_arch = "wasm32")]
-        let _ = timeout;
+        let limit = {
+            let _ = timeout;
+            Limit::Check(&|| false)
+        };
         Budget {
-            #[cfg(not(target_arch = "wasm32"))]
-            deadline: Instant::now() + timeout,
+            limit,
             cancel,
             spent: Cell::new(None),
         }
     }
 
-    /// Reads the cancel flag and the clock.
+    /// Returns a budget that runs out once `out_of_time` returns `true`, or once `cancel` is set.
+    ///
+    /// It stops with [`Error::Timeout`], like a budget whose deadline passed.
+    /// `out_of_time` is called at the same checkpoints that read the clock, so it should be
+    /// cheap, and it is not called again once it returned `true` or `cancel` was seen set.
+    pub fn with_check(
+        out_of_time: &'a (dyn Fn() -> bool + Sync),
+        cancel: Option<&'a AtomicBool>,
+    ) -> Self {
+        Budget {
+            limit: Limit::Check(out_of_time),
+            cancel,
+            spent: Cell::new(None),
+        }
+    }
+
+    /// Reads the cancel flag, then the clock or the caller's check.
     fn exhausted(&self) -> Option<Exhausted> {
         if self
             .cancel
@@ -323,14 +359,15 @@ impl<'a> Budget<'a> {
         {
             return Some(Exhausted::Cancelled);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        if Instant::now() >= self.deadline {
-            return Some(Exhausted::Timeout);
-        }
-        None
+        let out_of_time = match self.limit {
+            #[cfg(not(target_arch = "wasm32"))]
+            Limit::Deadline(deadline) => Instant::now() >= deadline,
+            Limit::Check(out_of_time) => out_of_time(),
+        };
+        out_of_time.then_some(Exhausted::Timeout)
     }
 
-    /// Fails once the parse is cancelled or past its deadline.
+    /// Fails once the parse is cancelled or out of time.
     pub(crate) fn check(&self) -> Result<(), Error> {
         self.stopped()
             .map_or(Ok(()), |exhausted| Err(exhausted.into()))

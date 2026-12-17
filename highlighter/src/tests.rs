@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use indexmap::{IndexMap, IndexSet};
 use skidder::Repo;
 use std::cell::{Cell, OnceCell};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::LazyLock;
 use tree_sitter::{Grammar, InputEdit, Point};
 
@@ -3172,4 +3172,143 @@ fn cleared_cancel_keeps_highlighter_halted() {
     highlighter.seek(0);
     assert_eq!(highlighter.halted(), Some(Error::Cancelled));
     assert_eq!(highlighter.next_event_offset(), u32::MAX);
+}
+
+/// The root range of a whole document, the one [`Syntax::new`] parses.
+fn whole_document() -> Vec<tree_sitter::Range> {
+    vec![tree_sitter::Range::new(
+        Point::ZERO,
+        Point::MAX,
+        0,
+        u32::MAX,
+    )]
+}
+
+/// A caller's check stands in for the clock: the parse polls it at the checkpoints that read the
+/// clock, stops with a timeout once it says the time is up, and calls it no more after that.
+#[test]
+fn caller_check_stops_a_parse() {
+    let loader = TestLanguageLoader::new();
+    let markdown = loader.get("markdown");
+    let text = fenced_doc(200);
+
+    // A check that never fires lets the parse finish.
+    let never = || false;
+    let budget = Budget::with_check(&never, None);
+    let parsed = Syntax::new_with_ranges_and_budget(
+        text.as_str().into(),
+        markdown,
+        &budget,
+        &loader,
+        whole_document(),
+    );
+    assert!(parsed.is_ok());
+
+    // The parse checks before every layer, so a check that fires on its eleventh call stops it
+    // long before it has visited the 200 fences.
+    let calls = AtomicUsize::new(0);
+    let out_of_time = || calls.fetch_add(1, Ordering::Relaxed) >= 10;
+    let budget = Budget::with_check(&out_of_time, None);
+    let result = Syntax::new_with_ranges_and_budget(
+        text.as_str().into(),
+        markdown,
+        &budget,
+        &loader,
+        whole_document(),
+    );
+    assert_eq!(result.err(), Some(Error::Timeout));
+    assert_eq!(calls.load(Ordering::Relaxed), 11);
+}
+
+/// A caller's check that fires between events halts the highlighter with a timeout, and the
+/// events it reported before match those of a highlighter without a budget.
+#[test]
+fn caller_check_halts_highlighter() {
+    let loader = TestLanguageLoader::new();
+    let syntax = Syntax::new(
+        LAYERED_DOC.into(),
+        loader.get("markdown"),
+        AMPLE_TIMEOUT,
+        &loader,
+    )
+    .unwrap();
+    let end = LAYERED_DOC.len() as u32;
+
+    // Count the lookups of a whole run to run out of time halfway through the next one.
+    // The loader's flag is the caller's measure of the time spent, which the check reads.
+    let spent = AtomicBool::new(false);
+    let counting = CancelAfter {
+        loader: &loader,
+        cancel_at: usize::MAX,
+        cancel: &spent,
+        lookups: Cell::new(0),
+    };
+    let full = highlight_events(
+        &mut Highlighter::new(&syntax, LAYERED_DOC.into(), &counting, 0..end),
+        end,
+    );
+    let spending = CancelAfter {
+        cancel_at: counting.lookups.get() / 2,
+        lookups: Cell::new(0),
+        ..counting
+    };
+    let out_of_time = || spent.load(Ordering::Relaxed);
+    let budget = Budget::with_check(&out_of_time, None);
+    let mut highlighter =
+        Highlighter::new_with_budget(&syntax, LAYERED_DOC.into(), &spending, 0..end, &budget);
+    let events = highlight_events(&mut highlighter, end);
+    assert_eq!(highlighter.halted(), Some(Error::Timeout));
+    assert_eq!(highlighter.next_event_offset(), u32::MAX);
+
+    // The highlights finished before the halt are kept: every event but the last, which drops
+    // them all, is the full run's.
+    let ((offset, event, highlights), before) = events.split_last().unwrap();
+    assert!(
+        before.len() + 1 < full.len(),
+        "{} of {} events",
+        events.len(),
+        full.len()
+    );
+    assert_eq!(before, &full[..before.len()]);
+    assert_eq!(*offset, full[before.len()].0);
+    assert_eq!(*event, HighlightEvent::Refresh);
+    assert!(highlights.is_empty());
+}
+
+/// The cancel flag is read before the caller's check, so a cancelled parse or highlighter says
+/// it was cancelled, not out of time, without calling the check.
+#[test]
+fn cancel_wins_over_caller_check() {
+    let loader = TestLanguageLoader::new();
+    let markdown = loader.get("markdown");
+    let calls = AtomicUsize::new(0);
+    let out_of_time = || {
+        calls.fetch_add(1, Ordering::Relaxed);
+        true
+    };
+    let cancel = AtomicBool::new(true);
+
+    let budget = Budget::with_check(&out_of_time, Some(&cancel));
+    let result = Syntax::new_with_ranges_and_budget(
+        LAYERED_DOC.into(),
+        markdown,
+        &budget,
+        &loader,
+        whole_document(),
+    );
+    assert_eq!(result.err(), Some(Error::Cancelled));
+
+    let syntax = Syntax::new(LAYERED_DOC.into(), markdown, AMPLE_TIMEOUT, &loader).unwrap();
+    let budget = Budget::with_check(&out_of_time, Some(&cancel));
+    let highlighter =
+        Highlighter::new_with_budget(&syntax, LAYERED_DOC.into(), &loader, 0.., &budget);
+    assert_eq!(highlighter.halted(), Some(Error::Cancelled));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+/// A budget can be built on one thread and moved to the one that parses.
+#[test]
+fn budget_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Budget<'static>>();
 }

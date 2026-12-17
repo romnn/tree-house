@@ -158,6 +158,26 @@ impl Syntax {
         loader: &impl LanguageLoader,
         ranges: Vec<tree_sitter::Range>,
     ) -> Result<Self, Error> {
+        let budget = Budget::new(timeout, cancel);
+        Self::new_with_ranges_and_budget(source, language, &budget, loader, ranges)
+    }
+
+    /// Parses like [`Self::new_with_ranges`], but stops once `budget` runs out.
+    ///
+    /// The budget can go on to a [`Highlighter`](highlighter::Highlighter) of the syntax, so the
+    /// parse and the highlighting share one limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the ranges, source, or grammar cannot be parsed, and
+    /// [`Error::Timeout`] or [`Error::Cancelled`] when `budget` runs out.
+    pub fn new_with_ranges_and_budget(
+        source: RopeSlice,
+        language: Language,
+        budget: &Budget,
+        loader: &impl LanguageLoader,
+        ranges: Vec<tree_sitter::Range>,
+    ) -> Result<Self, Error> {
         let root_layer = LayerData {
             parse_tree: None,
             language,
@@ -178,7 +198,7 @@ impl Syntax {
         };
 
         syntax
-            .parse(source, timeout, cancel, loader)
+            .parse_with_budget(source, budget, loader)
             .map(|_| syntax)
     }
 
