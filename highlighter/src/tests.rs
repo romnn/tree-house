@@ -3239,6 +3239,29 @@ fn spent_budget_completes_an_empty_parse() {
     assert_eq!(budget.stopped(), None);
 }
 
+/// A parse under a budget already spent reports the stop, also over a text whose first token
+/// is long, which the parse checks for before the lexer can scan it.
+#[test]
+fn spent_budget_stops_a_parse_before_it_starts() {
+    let loader = TestLanguageLoader::new();
+    let cancel = AtomicBool::new(true);
+    let budget = Budget::new(AMPLE_TIMEOUT, Some(&cancel));
+    let text = format!(r#"let s = "{}";"#, "x".repeat(100_000));
+    let parsed = Syntax::new_with_ranges_and_budget(
+        text.as_str().into(),
+        loader.get("rust"),
+        &budget,
+        &loader,
+        whole_document(),
+    );
+    assert!(
+        matches!(parsed, Err(Error::Cancelled)),
+        "{:?}",
+        parsed.err()
+    );
+    assert!(matches!(budget.stopped(), Some(Error::Cancelled)));
+}
+
 /// A search that reaches the end of its range without finding a capture completes under a
 /// budget that has run out: only a check that cut the search short halts the highlighter.
 #[test]

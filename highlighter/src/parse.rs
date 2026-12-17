@@ -255,17 +255,19 @@ impl LayerData {
             .as_ref()
             .filter(|tree| tree_has_ranges(tree, &self.ranges));
 
-        let mut stopped = None;
+        // Tree-sitter first asks after a parse action, which can come only after the lexer has
+        // scanned a long token, so a budget already spent stops the parse before it starts.
+        // Empty text has nothing to scan and completes.
+        if source.len_bytes() > 0 {
+            budget.check()?;
+        }
         let mut progress = |_: &_| match budget.check() {
             Ok(()) => ControlFlow::Continue(()),
-            Err(err) => {
-                stopped = Some(err);
-                ControlFlow::Break(())
-            }
+            Err(_) => ControlFlow::Break(()),
         };
         let new_tree = parser.parse_with_options(source, tree, ParseOptions::new(&mut progress));
         let Some(new_tree) = new_tree else {
-            return Err(stopped.unwrap_or(Error::Timeout));
+            return Err(budget.stopped().unwrap_or(Error::Timeout));
         };
         let changed = tree.map(|old_tree| {
             old_tree
