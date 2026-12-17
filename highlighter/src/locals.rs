@@ -302,7 +302,7 @@ impl Syntax {
                         )?;
                         let mut new = Vec::new();
                         for span in &spans {
-                            budget.checkpoint()?;
+                            budget.check()?;
                             let span = span.clone();
                             query_captures(
                                 query, depths, &root, source, span, &anchors, budget, &mut new,
@@ -312,7 +312,7 @@ impl Syntax {
                             grew | absorb(&mut spans, &capture.extent)
                         });
                         for anchor in &anchors {
-                            budget.checkpoint()?;
+                            budget.check()?;
                             let spread = injection_query.local_depth_spread;
                             if !anchor_holds(
                                 query, depths, spread, &root, source, anchor, &old, &new, budget,
@@ -322,7 +322,7 @@ impl Syntax {
                             }
                         }
                         // A halted anchor check fails, so it may have grown the spans for nothing.
-                        budget.checkpoint()?;
+                        budget.completed()?;
                         if !escaped {
                             return Ok(new);
                         }
@@ -348,7 +348,7 @@ impl Syntax {
             (_, old) => {
                 let mut captures = Vec::new();
                 let query_all = |captures: &mut Vec<LocalCapture>| {
-                    budget.checkpoint()?;
+                    budget.check()?;
                     query_captures(
                         query,
                         depths,
@@ -359,7 +359,7 @@ impl Syntax {
                         budget,
                         captures,
                     );
-                    budget.checkpoint()
+                    budget.completed()
                 };
                 if let Err(err) = query_all(&mut captures) {
                     layer_data.locals.captures = old;
