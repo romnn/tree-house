@@ -463,21 +463,20 @@ impl<'a, 'tree: 'a, Loader: LanguageLoader> Highlighter<'a, 'tree, Loader> {
 
     /// Finds the next query event, or nothing once the budget has run out.
     ///
-    /// The budget is checked before the search and again after it, because a cursor that the
-    /// budget halts returns only the matches it finished, so the event found after it can't be
-    /// trusted.
+    /// The cursors and the query iterator check the budget as they work, and a cursor that it
+    /// halts returns only the matches it finished, so the event found after a check that stopped
+    /// the search can't be trusted.
+    /// Only a check during the search halts the highlighter: a search that reaches the end of
+    /// its range without one completes, even once the budget has run out.
     fn search(&mut self) -> Option<QueryIterEvent<'tree, ()>> {
         let Some(budget) = self.budget else {
             return self.query.next();
         };
-        if self.halted.is_none() {
-            self.halted = budget.stopped();
-        }
         if self.halted.is_some() {
             return None;
         }
         let event = self.query.next();
-        self.halted = budget.stopped();
+        self.halted = budget.recorded();
         event.filter(|_| self.halted.is_none())
     }
 

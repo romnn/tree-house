@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::mem::take;
 use std::ops::ControlFlow;
+use std::panic::RefUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
@@ -140,8 +141,11 @@ impl Syntax {
                 .collect(),
         );
 
+        // Each stage checks the budget right before work it can cut short: the parser and the
+        // query cursors as they run, and the queries before each cursor.
+        // A layer with nothing left to do, such as one over an empty source, never checks, so it
+        // completes even once the budget has run out.
         while let Some(layer) = queue.pop() {
-            budget.check()?;
             let layer_data = self.layer_mut(layer);
             if layer_data.ranges.is_empty() {
                 // Skip re-parsing and querying layers without any ranges.
@@ -280,10 +284,12 @@ impl LayerData {
 ///
 /// The limit is a deadline on the clock, or a check the caller supplies.
 /// Everything run under one budget shares its limit, so once it runs out it stays out.
+/// The first check that finds it out records why, and [`Self::stopped`] reports that one reason
+/// to every stage, including a caller's own work under [`Self::check`].
 pub struct Budget<'a> {
     limit: Limit<'a>,
     cancel: Option<&'a AtomicBool>,
-    /// Why the budget ran out, recorded the first time anything notices, so that it stays out.
+    /// Why the budget ran out, recorded the first time a check notices, so that it stays out.
     spent: Cell<Option<Exhausted>>,
 }
 
@@ -293,7 +299,7 @@ enum Limit<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     Deadline(Instant),
     /// Once the check returns `true`.
-    Check(&'a (dyn Fn() -> bool + Sync)),
+    Check(&'a (dyn Fn() -> bool + Sync + RefUnwindSafe)),
 }
 
 /// Why a [`Budget`] ran out.
@@ -338,10 +344,12 @@ impl<'a> Budget<'a> {
     /// Returns a budget that runs out once `out_of_time` returns `true`, or once `cancel` is set.
     ///
     /// It stops with [`Error::Timeout`], like a budget whose deadline passed.
-    /// `out_of_time` is called at the same checkpoints that read the clock, so it should be
-    /// cheap, and it is not called again once it returned `true` or `cancel` was seen set.
+    /// `out_of_time` is called wherever the clock would be read, so it should be cheap, and it
+    /// is not called again once it returned `true` or `cancel` was seen set.
+    /// It must not panic: the parser and the query cursors call it from C, where a panic aborts
+    /// the process.
     pub fn with_check(
-        out_of_time: &'a (dyn Fn() -> bool + Sync),
+        out_of_time: &'a (dyn Fn() -> bool + Sync + RefUnwindSafe),
         cancel: Option<&'a AtomicBool>,
     ) -> Self {
         Budget {
@@ -349,6 +357,51 @@ impl<'a> Budget<'a> {
             cancel,
             spent: Cell::new(None),
         }
+    }
+
+    /// Fails once the budget has run out, reading the cancel flag and then the clock or the
+    /// caller's check unless an earlier check already found it out.
+    ///
+    /// Check right before work the budget may cut short, and skip that work once it fails:
+    /// a check after work that finished could report a stop that cut nothing short.
+    /// The parser and a query cursor check only after a fixed amount of work, so a short
+    /// one can finish without checking, and checking before every cursor keeps a cancel or
+    /// timeout from waiting for more than the one cursor that is running.
+    pub fn check(&self) -> Result<(), Error> {
+        self.poll()
+            .map_or(Ok(()), |exhausted| Err(exhausted.into()))
+    }
+
+    /// Returns why the budget stopped work, [`Error::Timeout`] or [`Error::Cancelled`], or
+    /// `None` while no check has found it out.
+    ///
+    /// It reads neither the flag nor the clock, so work that finished before the budget ran out
+    /// is never reported as stopped.
+    pub fn stopped(&self) -> Option<Error> {
+        self.spent.get().map(Error::from)
+    }
+
+    /// Fails if a check stopped the work so far, such as a query run with
+    /// [`Self::query_options`] that halted, whose matches are then incomplete.
+    pub(crate) fn completed(&self) -> Result<(), Error> {
+        self.stopped().map_or(Ok(()), Err)
+    }
+
+    /// Returns why the budget ran out, reading the flag and the limit unless an earlier check
+    /// found it out.
+    ///
+    /// The first answer that it ran out is kept, so clearing the cancel flag afterwards doesn't
+    /// let anything under the budget resume.
+    pub(crate) fn poll(&self) -> Option<Exhausted> {
+        if self.spent.get().is_none() {
+            self.spent.set(self.exhausted());
+        }
+        self.spent.get()
+    }
+
+    /// The reason a check recorded, without checking.
+    pub(crate) fn recorded(&self) -> Option<Exhausted> {
+        self.spent.get()
     }
 
     /// Reads the cancel flag, then the clock or the caller's check.
@@ -367,37 +420,9 @@ impl<'a> Budget<'a> {
         out_of_time.then_some(Exhausted::Timeout)
     }
 
-    /// Fails once the parse is cancelled or out of time.
-    pub(crate) fn check(&self) -> Result<(), Error> {
-        self.stopped()
-            .map_or(Ok(()), |exhausted| Err(exhausted.into()))
-    }
-
-    /// Fails if a query run with [`Self::query_options`] halted, because then its matches are
-    /// incomplete, or if the budget has run out since.
-    ///
-    /// A cursor consults its progress check only after a fixed amount of work, so a short one
-    /// can finish without noticing the budget ran out.
-    /// Checking before every cursor keeps a cancel or timeout from waiting for more than the one
-    /// cursor that is running.
-    pub(crate) fn checkpoint(&self) -> Result<(), Error> {
-        // A halted query recorded why the budget ran out, so the check covers it.
-        self.check()
-    }
-
-    /// Returns why the budget ran out, or `None` while it has not.
-    ///
-    /// The first answer that it ran out is kept, so clearing the cancel flag afterwards doesn't
-    /// let anything under the budget resume.
-    pub(crate) fn stopped(&self) -> Option<Exhausted> {
-        if self.spent.get().is_none() {
-            self.spent.set(self.exhausted());
-        }
-        self.spent.get()
-    }
-
     /// Options that halt a query once the budget runs out.
-    /// Call [`Self::checkpoint`] before starting the query and before using its results.
+    /// Call [`Self::check`] before starting the query and [`Self::completed`] before using its
+    /// results.
     pub(crate) fn query_options(&self) -> QueryCursorOptions<'_> {
         QueryCursorOptions::new(self)
     }
@@ -405,7 +430,7 @@ impl<'a> Budget<'a> {
 
 impl QueryProgress for Budget<'_> {
     fn progress(&self, _: &QueryCursorState) -> ControlFlow<()> {
-        match self.stopped() {
+        match self.poll() {
             Some(_) => ControlFlow::Break(()),
             None => ControlFlow::Continue(()),
         }

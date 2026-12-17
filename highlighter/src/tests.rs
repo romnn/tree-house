@@ -3217,7 +3217,41 @@ fn caller_check_stops_a_parse() {
         whole_document(),
     );
     assert_eq!(result.err(), Some(Error::Timeout));
+    assert_eq!(budget.stopped(), Some(Error::Timeout));
     assert_eq!(calls.load(Ordering::Relaxed), 11);
+}
+
+/// A parse with nothing to cut short completes even under a budget that has run out, and the
+/// budget records no stop: an empty source has no tree to build and no captures to query.
+#[test]
+fn spent_budget_completes_an_empty_parse() {
+    let loader = TestLanguageLoader::new();
+    let spent = || true;
+    let budget = Budget::with_check(&spent, None);
+    let parsed = Syntax::new_with_ranges_and_budget(
+        "".into(),
+        loader.get("rust"),
+        &budget,
+        &loader,
+        whole_document(),
+    );
+    assert!(parsed.is_ok());
+    assert_eq!(budget.stopped(), None);
+}
+
+/// A search that reaches the end of its range without finding a capture completes under a
+/// budget that has run out: only a check that cut the search short halts the highlighter.
+#[test]
+fn spent_budget_completes_a_search_that_finds_nothing() {
+    let loader = TestLanguageLoader::new();
+    let text = "\n\n\n";
+    let syntax = Syntax::new(text.into(), loader.get("rust"), AMPLE_TIMEOUT, &loader).unwrap();
+    let spent = || true;
+    let budget = Budget::with_check(&spent, None);
+    let mut highlighter = Highlighter::new_with_budget(&syntax, text.into(), &loader, 0.., &budget);
+    assert!(highlight_events(&mut highlighter, text.len() as u32).is_empty());
+    assert_eq!(highlighter.halted(), None);
+    assert_eq!(budget.stopped(), None);
 }
 
 /// A caller's check that fires between events halts the highlighter with a timeout, and the
@@ -3258,6 +3292,7 @@ fn caller_check_halts_highlighter() {
         Highlighter::new_with_budget(&syntax, LAYERED_DOC.into(), &spending, 0..end, &budget);
     let events = highlight_events(&mut highlighter, end);
     assert_eq!(highlighter.halted(), Some(Error::Timeout));
+    assert_eq!(budget.stopped(), Some(Error::Timeout));
     assert_eq!(highlighter.next_event_offset(), u32::MAX);
 
     // The highlights finished before the halt are kept: every event but the last, which drops
@@ -3306,9 +3341,10 @@ fn cancel_wins_over_caller_check() {
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
-/// A budget can be built on one thread and moved to the one that parses.
+/// A budget can be built on one thread and moved to the one that parses, and held across a
+/// `catch_unwind`.
 #[test]
-fn budget_is_send() {
-    fn assert_send<T: Send>() {}
-    assert_send::<Budget<'static>>();
+fn budget_is_send_and_unwind_safe() {
+    fn assert_send_and_unwind_safe<T: Send + std::panic::UnwindSafe>() {}
+    assert_send_and_unwind_safe::<Budget<'static>>();
 }

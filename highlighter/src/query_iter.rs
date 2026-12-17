@@ -63,14 +63,16 @@ pub(crate) trait IterStrategy<'a, 'tree>: Sized {
     }
 }
 
-/// Whether `budget` has run out, checked before every capture a layer hands out.
+/// Whether `budget` has run out, checked before every capture or match a layer hands out.
 ///
 /// A match that finishes late hands out all its buffered captures without the cursor doing the
 /// work that polls its progress check, and the iterator can drop or reject thousands of them in
 /// one search, so the progress check alone would not stop it.
+/// It is checked once the cursor has produced the item, so a cursor that runs out of matches
+/// completes rather than stopping.
 #[inline]
 fn out_of_budget(budget: Option<&Budget<'_>>) -> bool {
-    budget.is_some_and(|budget| budget.stopped().is_some())
+    budget.is_some_and(|budget| budget.poll().is_some())
 }
 
 pub(crate) struct CaptureStrategy;
@@ -87,11 +89,12 @@ impl<'a, 'tree> IterStrategy<'a, 'tree> for CaptureStrategy {
         budget: Option<&Budget<'_>>,
     ) -> Option<Self::Peeked> {
         loop {
-            if out_of_budget(budget) {
-                return None;
-            }
             let mut cur = cursor.take()?;
             let (query_match, node_idx) = cur.next_matched_node()?;
+            if out_of_budget(budget) {
+                *cursor = Some(cur);
+                return None;
+            }
             let node = query_match.matched_node(node_idx);
             let match_id = query_match.id();
             let pattern = query_match.pattern();
@@ -143,11 +146,12 @@ impl<'a, 'tree> IterStrategy<'a, 'tree> for MatchStrategy {
         budget: Option<&Budget<'_>>,
     ) -> Option<Self::Peeked> {
         loop {
-            if out_of_budget(budget) {
-                return None;
-            }
             let mut cur = cursor.take()?;
             let query_match = cur.next_match()?;
+            if out_of_budget(budget) {
+                *cursor = Some(cur);
+                return None;
+            }
 
             let start = query_match
                 .matched_nodes()

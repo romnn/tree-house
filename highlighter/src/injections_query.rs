@@ -620,7 +620,7 @@ impl InjectionsQuery {
             // Each match lies inside a single span, so concatenating the results keeps them in order.
             let mut matches = Vec::new();
             for span in &spans {
-                budget.checkpoint()?;
+                budget.check()?;
                 let anchors = anchors.clone();
                 matches.extend(self.execute(
                     node,
@@ -632,14 +632,14 @@ impl InjectionsQuery {
                     move |extent| !anchors.contains(extent),
                 ));
             }
-            budget.checkpoint()?;
+            budget.completed()?;
             // `execute` sees the same matches as the pre-pass, so this cannot grow the spans
             // unless the two cursors hit the match limit differently.
             let mut escaped = matches
                 .iter()
                 .fold(false, |grew, mat| grew | absorb(&mut spans, &mat.extent));
             for anchor in &anchors {
-                budget.checkpoint()?;
+                budget.check()?;
                 // Unresolved matches are only kept by re-querying them.
                 if old_unresolved.contains(anchor)
                     || !self.anchor_holds(
@@ -659,7 +659,7 @@ impl InjectionsQuery {
                 }
             }
             // A halted anchor check fails, so it may have grown the spans for nothing.
-            budget.checkpoint()?;
+            budget.completed()?;
             if !escaped {
                 return Ok(Narrowed {
                     spans,
@@ -850,7 +850,7 @@ pub(crate) fn grow_spans<'a>(
             .flat_map(|span| [span.start..span.start + 1, span.end - 1..span.end])
             .collect();
         for edge in edges {
-            budget.checkpoint()?;
+            budget.check()?;
             let mut cursor = InactiveQueryCursor::new(edge, TREE_SITTER_MATCH_LIMIT)
                 .execute_query_with_options(query, node, source, budget.query_options());
             while let Some(query_match) = cursor.next_match() {
@@ -862,7 +862,7 @@ pub(crate) fn grow_spans<'a>(
         }
         if !grew {
             anchors.retain(|anchor| !contains_any(spans, anchor));
-            return budget.checkpoint();
+            return budget.completed();
         }
     }
 }
